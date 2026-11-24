@@ -241,14 +241,6 @@ impl Decoder for ProtocolHeaderCodec {
     type Item = ProtocolHeader;
     type Error = NegotiationError;
 
-    fn decode_eof(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        match self.decode(src)? {
-            Some(header) => Ok(Some(header)),
-            None if src.is_empty() => Ok(None),
-            None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-        }
-    }
-
     fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         // If the bytes look valid, but a frame isn’t fully available yet, then Ok(None) is
         // returned. This indicates to the Framed instance that it needs to read some more bytes

@@ -10,7 +10,7 @@
 /* -------------------------------- Transport ------------------------------- */
 
 use fe2o3_amqp_types::{
-    definitions::{MAJOR, MINOR, MIN_MAX_FRAME_SIZE, REVISION},
+    definitions::{MAJOR, MIN_MAX_FRAME_SIZE, MINOR, REVISION},
     states::ConnectionState,
 };
 
@@ -44,7 +44,7 @@ pin_project! {
         framed_write: FramedWrite<WriteHalf<Io>, LengthDelimitedCodec>,
 
         #[pin]
-        framed_read: FramedRead<ReadHalf<Io>, LengthDelimitedCodec>,
+        framed_read: FramedRead<ReadHalf<Io>, ReceiveCodec>,
 
         #[pin]
         idle_timeout: Option<IdleTimeout>,
@@ -83,7 +83,7 @@ where
         self,
     ) -> (
         FramedWrite<WriteHalf<Io>, LengthDelimitedCodec>,
-        FramedRead<ReadHalf<Io>, LengthDelimitedCodec>,
+        FramedRead<ReadHalf<Io>, ReceiveCodec>,
     ) {
         (self.framed_write, self.framed_read)
     }
@@ -104,7 +104,7 @@ where
     pub fn bind_to_framed_codec(
         // framed: Framed<Io, LengthDelimitedCodec>,
         framed_write: FramedWrite<WriteHalf<Io>, LengthDelimitedCodec>,
-        framed_read: FramedRead<ReadHalf<Io>, LengthDelimitedCodec>,
+        framed_read: FramedRead<ReadHalf<Io>, ReceiveCodec>,
         idle_timeout: Option<Duration>,
     ) -> Self {
         let idle_timeout = match idle_timeout {
@@ -300,6 +300,41 @@ where
     }
 }
 
+/// Length framing with a typed EOF when an inbound frame is unfinished.
+#[derive(Debug)]
+pub struct ReceiveCodec {
+    inner: LengthDelimitedCodec,
+    incomplete: bool,
+}
+
+impl ReceiveCodec {
+    fn set_max_frame_length(&mut self, maximum: usize) {
+        self.inner.set_max_frame_length(maximum);
+    }
+}
+
+impl Decoder for ReceiveCodec {
+    type Item = bytes::BytesMut;
+    type Error = io::Error;
+
+    fn decode(&mut self, bytes: &mut bytes::BytesMut) -> io::Result<Option<bytes::BytesMut>> {
+        self.incomplete |= !bytes.is_empty();
+        let frame = self.inner.decode(bytes)?;
+        if frame.is_some() {
+            self.incomplete = false;
+        }
+        Ok(frame)
+    }
+
+    fn decode_eof(&mut self, bytes: &mut bytes::BytesMut) -> io::Result<Option<bytes::BytesMut>> {
+        match self.decode(bytes)? {
+            Some(frame) => Ok(Some(frame)),
+            None if self.incomplete => Err(io::ErrorKind::UnexpectedEof.into()),
+            None => Ok(None),
+        }
+    }
+}
+
 /// Creates a LengthDelimitedCodec that can handle the AMQP and SASL frames
 fn length_delimited_encoder(max_frame_size: usize) -> LengthDelimitedCodec {
     LengthDelimitedCodec::builder()
@@ -312,13 +347,17 @@ fn length_delimited_encoder(max_frame_size: usize) -> LengthDelimitedCodec {
         .new_codec()
 }
 
-fn length_delimited_decoder(max_frame_size: usize) -> LengthDelimitedCodec {
-    LengthDelimitedCodec::builder()
+fn length_delimited_decoder(max_frame_size: usize) -> ReceiveCodec {
+    let inner = LengthDelimitedCodec::builder()
         .big_endian()
         .length_field_length(4)
         .max_frame_length(max_frame_size)
         .length_adjustment(-4)
-        .new_codec()
+        .new_codec();
+    ReceiveCodec {
+        inner,
+        incomplete: false,
+    }
 }
 
 #[cfg_attr(feature = "tracing", tracing::instrument(name = "SEND", skip_all))]
@@ -529,7 +568,7 @@ where
                 match this.as_mut().poll_flush(cx) {
                     Poll::Ready(Ok(())) => return Poll::Ready(DuplexEvent::Flushed),
                     Poll::Ready(Err(error)) => {
-                        return Poll::Ready(DuplexEvent::Incoming(Some(Err(error))))
+                        return Poll::Ready(DuplexEvent::Incoming(Some(Err(error))));
                     }
                     Poll::Pending => {}
                 }
@@ -594,7 +633,7 @@ where
                 if let Some(delay) = this.idle_timeout.as_pin_mut() {
                     match delay.poll(cx) {
                         Poll::Ready(_elapsed) => {
-                            return Poll::Ready(Some(Err(Error::IdleTimeoutElapsed)))
+                            return Poll::Ready(Some(Err(Error::IdleTimeoutElapsed)));
                         }
                         Poll::Pending => return Poll::Pending,
                     }
@@ -694,9 +733,9 @@ mod tests {
     use crate::frames::amqp::FrameEncoder;
 
     use super::{
+        Transport,
         amqp::{Frame, FrameBody},
         protocol_header::ProtocolHeaderCodec,
-        Transport,
     };
 
     #[tokio::test]

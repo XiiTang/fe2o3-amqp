@@ -1561,3 +1561,11 @@ a delayed observer must keep it even if the deadline has passed. The Boundless
 host Close regression holds the observer after dispatch and advances the
 deadline after the engine commits. It checks the original Close evidence and
 the separate engine and pump joins. Timeout policy stays in Boundless.
+
+## Typed receive EOF for unfinished input
+
+Upstream protocol-header and length-delimited decoders inherit Tokio default EOF handling, which returns untyped Other for residual input. The patch delegates framing to the same codecs and reports UnexpectedEof when they still need input. Complete headers/frames, malformed input, limits, decoded Close and engine arbitration retain their paths.
+
+The rule is that a reliable stream ending before required input completes reports a receive cut. The check point is transport::ReceiveCodec and ProtocolHeaderCodec::decode_eof. Boundless converts its typed native evidence through network::failure and keeps existing answer and end selection. The regression is protocols::amqp1::tests::a_peer_ending_the_open_fails_the_connect and protocols::amqp1::tests::state_validation::a_disconnect_the_peer_answers_with_the_end_of_its_socket_fails. These tests are run with the Boundless integration change for #836.
+
+Upstream submission is deferred under the owner's no-GitHub-writes instruction for this batch.

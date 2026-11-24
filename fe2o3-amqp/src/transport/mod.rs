@@ -10,7 +10,7 @@
 /* -------------------------------- Transport ------------------------------- */
 
 use fe2o3_amqp_types::{
-    definitions::{MAJOR, MIN_MAX_FRAME_SIZE, MINOR, REVISION},
+    definitions::{MAJOR, MINOR, MIN_MAX_FRAME_SIZE, REVISION},
     states::ConnectionState,
 };
 
@@ -733,9 +733,9 @@ mod tests {
     use crate::frames::amqp::FrameEncoder;
 
     use super::{
-        Transport,
         amqp::{Frame, FrameBody},
         protocol_header::ProtocolHeaderCodec,
+        Transport,
     };
 
     #[tokio::test]

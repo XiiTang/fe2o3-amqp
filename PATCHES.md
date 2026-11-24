@@ -1569,3 +1569,27 @@ Upstream protocol-header and length-delimited decoders inherit Tokio default EOF
 The rule is that a reliable stream ending before required input completes reports a receive cut. The check point is transport::ReceiveCodec and ProtocolHeaderCodec::decode_eof. Boundless converts its typed native evidence through network::failure and keeps existing answer and end selection. The regression is protocols::amqp1::tests::a_peer_ending_the_open_fails_the_connect and protocols::amqp1::tests::state_validation::a_disconnect_the_peer_answers_with_the_end_of_its_socket_fails. These tests are run with the Boundless integration change for #836.
 
 Upstream submission is deferred under the owner's no-GitHub-writes instruction for this batch.
+
+### Public API and upstream comparison
+
+ConnectionHandle's public error carries an I/O kind, but not the private frame
+or protocol-header decoder's residual state. Transport::bind_to_framed_codec
+requires the concrete LengthDelimitedCodec, rather than a caller-supplied generic
+decoder, and the Connection builder constructs that transport itself. The eight
+byte ProtocolHeaderCodec likewise owns its partial header. Generic Other cannot
+be relabelled as EOF without also relabelling malformed/limit or unrelated I/O.
+The patch delegates ordinary decoding to the same codecs and exposes only their
+unfinished EOF as UnexpectedEof. The error registry remains Boundless's owner.
+
+Current upstream transport/mod.rs still fixes the decoder to LengthDelimitedCodec;
+protocol_header.rs still inherits default decode_eof. Complete invalid headers,
+frame limits and decoded Close keep their original paths. The patch does not
+change ConnectionHandle engine-result consumption, close, join or retry behavior;
+Boundless's private Engine wrapper owns publication of that result.
+
+Regression evidence: at 00b7ae0f482a60a2d43000d7af2b9b89e3f9612a on macOS arm64,
+Boundless protocols::amqp1::tests::a_peer_ending_the_open_fails_the_connect covered
+empty and partial protocol headers and Open frames, and
+protocols::amqp1::tests::state_validation::a_disconnect_the_peer_answers_with_the_end_of_its_socket_fails
+covered established input. Both passed. 40f29c88f236c2b8d1de444a438256fd8b6cae93
+only restored import ordering.

@@ -29,8 +29,8 @@ use crate::{
         self, AttachmentId, IncomingChannel, InputHandle, LinkFlow, OutgoingChannel,
         OutputAttachment, OutputHandle,
     },
-    link::{LinkFrame, LinkRelay, SessionStopReason},
-    util::{is_consecutive, Constant},
+    link::{LinkFrame, LinkRelay, LinkRelayError, RouteChange, SessionStopReason},
+    util::Constant,
     Payload,
 };
 
@@ -439,8 +439,46 @@ pub struct Session {
     // Attachments whose own detach/close has been sent and is still awaiting
     // the peer's answer
     pub(crate) close_pending: HashSet<OutputAttachment>,
-    // Maps from DeliveryId to link.DeliveryCount
-    pub(crate) delivery_tag_by_id: HashMap<(Role, DeliveryNumber), (InputHandle, DeliveryTag)>, // Role must be the remote peer's role
+    // The role in a route key belongs to the peer.
+    pub(crate) delivery_tag_by_id: HashMap<(Role, DeliveryNumber), DeliveryRoute>,
+    pub(crate) delivery_routes: transfer_queue::Routes,
+}
+
+#[derive(Debug)]
+pub(crate) struct DeliveryRoute {
+    input: InputHandle,
+    attachment: AttachmentId,
+    tag: DeliveryTag,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+pub(crate) struct DispositionEchoes {
+    ids: std::iter::Peekable<std::vec::IntoIter<DeliveryNumber>>,
+    state: Option<fe2o3_amqp_types::messaging::DeliveryState>,
+}
+
+impl Iterator for DispositionEchoes {
+    type Item = Disposition;
+
+    fn next(&mut self) -> Option<Disposition> {
+        let first = self.ids.next()?;
+        let mut last = first;
+        while self
+            .ids
+            .peek()
+            .is_some_and(|next| last.checked_add(1) == Some(*next))
+        {
+            last = self.ids.next().expect("peeked route");
+        }
+        Some(Disposition {
+            role: Role::Sender,
+            first,
+            last: Some(last),
+            settled: true,
+            state: self.state.clone(),
+            batchable: false,
+        })
+    }
 }
 
 /// An outgoing transfer waiting for the peer's session window, with the
@@ -450,7 +488,7 @@ pub(crate) type BufferedTransfer = (
     AttachmentId,
     Transfer,
     Payload,
-    Option<tokio::sync::OwnedSemaphorePermit>,
+    Option<transfer_queue::TransferSlots>,
 );
 
 impl Session {
@@ -519,7 +557,7 @@ impl Session {
         attachment: AttachmentId,
         mut transfer: Transfer,
         payload: Payload,
-        queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Option<SessionFrame>, SessionInnerError> {
         if !self.is_current_output_attachment(&transfer.handle.clone().into(), attachment) {
             return Ok(None);
@@ -531,30 +569,29 @@ impl Session {
 
         // TODO: What policy would result in a decrement in outgoing-window?
 
-        // If not set on the first (or only) transfer for a (multi-transfer)
-        // delivery, then the settled flag MUST be interpreted as being false.
-        //
-        // If the negotiated value for snd-settle-mode at attachment is settled,
-        // then this field MUST be true on at least one transfer frame for a
-        // delivery
-        //
-        // If the negotiated value for snd-settle-mode at attachment is unsettled,
-        // then this field MUST be false (or unset) on every transfer frame for a
-        // delivery
-        let settled = transfer.settled.unwrap_or(false);
-
-        // Only the first transfer is required to have delivery_tag and delivery_id
-        if let Some(delivery_tag) = &transfer.delivery_tag {
-            // The next-outgoing-id is the transfer-id to assign to the next transfer frame.
+        let (queue_slot, route_slot) =
+            queue_slot.map_or((None, None), |slots| (Some(slots.bytes), slots.route));
+        if let Some(tag) = &transfer.delivery_tag {
             let delivery_id = self.next_outgoing_id;
             transfer.delivery_id = Some(delivery_id);
-
-            // Disposition doesn't carry delivery tag
-            if !settled {
-                self.delivery_tag_by_id.insert(
+            if transfer_queue::needs_route(&transfer) {
+                let permit = route_slot.expect("routed first Transfer owns admission");
+                let replaced = self.delivery_tag_by_id.insert(
                     (Role::Receiver, delivery_id),
-                    (input_handle, delivery_tag.clone()),
+                    DeliveryRoute {
+                        input: input_handle,
+                        attachment,
+                        tag: tag.clone(),
+                        _permit: permit,
+                    },
                 );
+                // AMQP serial arithmetic can wrap while an old route is
+                // still unresolved. There is only one wire key at a time.
+                drop(replaced);
+            } else if transfer.aborted || transfer.settled == Some(true) {
+                self.retire_matching_routes(|(role, _), route| {
+                    *role == Role::Receiver && route.attachment == attachment && route.tag == *tag
+                });
             }
         }
 
@@ -670,7 +707,7 @@ impl Session {
         cur_attachment: AttachmentId,
         cur_transfer: Transfer,
         cur_payload: Payload,
-        cur_queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        cur_queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Vec<SessionFrame>, SessionInnerError> {
         // Drain the buffered transfers first
         let mut frames =
@@ -822,7 +859,7 @@ impl endpoint::Session for Session {
         match self.allocate_link(link_name, None) {
             Ok(attachment) => {
                 let value = link_relay.with_output_handle(attachment.clone());
-                self.link_by_input_handle.insert(input_handle, value);
+                self.install_relay(input_handle, value);
                 Ok(attachment)
             }
             Err(err) => Err(err),
@@ -837,6 +874,7 @@ impl endpoint::Session for Session {
     fn retire_link_allocation(&mut self, attachment: &OutputAttachment) -> bool {
         let removed = self.deallocate_link(attachment);
         if removed {
+            self.retire_attachment_routes(attachment.id);
             self.link_by_input_handle.retain(|_, relay| match relay {
                 LinkRelay::Sender { output_handle, .. }
                 | LinkRelay::Receiver { output_handle, .. } => output_handle.id != attachment.id,
@@ -900,7 +938,7 @@ impl endpoint::Session for Session {
 
                     let input_handle = InputHandle::from(attach.handle.clone()); // handle is just a wrapper around u32
                     relay.send(LinkFrame::Attach(attach)).await?;
-                    self.link_by_input_handle.insert(input_handle, relay);
+                    self.install_relay(input_handle, relay);
 
                     Ok(())
                 }
@@ -971,21 +1009,50 @@ impl endpoint::Session for Session {
             .ok_or(SessionInnerError::WindowViolation)?;
 
         let input_handle = InputHandle::from(transfer.handle.clone());
-        match self.link_by_input_handle.get_mut(&input_handle) {
-            Some(link_relay) => {
-                let id_and_tag = link_relay
-                    .on_incoming_transfer(transfer, payload, Some(slot))
-                    .await?;
-
-                // FIXME: If the unsettled map needs this
-                if let Some((delivery_id, delivery_tag)) = id_and_tag {
-                    self.delivery_tag_by_id
-                        .insert((Role::Sender, delivery_id), (input_handle, delivery_tag));
+        let relay = self
+            .link_by_input_handle
+            .get_mut(&input_handle)
+            .ok_or(SessionInnerError::UnattachedHandle)?;
+        let attachment = relay.attachment_id();
+        let routes = &self.delivery_tag_by_id;
+        let pool = &self.delivery_routes;
+        let change = relay
+            .accept_transfer(transfer, payload, Some(slot), |id, tag| {
+                if let Some(route) = routes.get(&(Role::Sender, id)) {
+                    if route.attachment == attachment && route.tag == *tag {
+                        return Ok(None);
+                    }
+                    return Err(LinkRelayError::InvalidTransfer);
+                }
+                pool.admit()
+                    .map(Some)
+                    .map_err(|maximum| LinkRelayError::DeliveryRouteLimit { maximum })
+            })
+            .await?;
+        match change {
+            Some(RouteChange::Add(id, tag, permit)) => {
+                self.delivery_tag_by_id.insert(
+                    (Role::Sender, id),
+                    DeliveryRoute {
+                        input: input_handle,
+                        attachment,
+                        tag,
+                        _permit: permit,
+                    },
+                );
+            }
+            Some(RouteChange::Retire(id, tag)) => {
+                let key = (Role::Sender, id);
+                if self
+                    .delivery_tag_by_id
+                    .get(&key)
+                    .is_some_and(|route| route.attachment == attachment && route.tag == tag)
+                {
+                    self.retire_route(&key);
                 }
             }
-            None => return Err(SessionInnerError::UnattachedHandle),
-        };
-
+            None => {}
+        }
         Ok(None)
     }
 
@@ -993,84 +1060,41 @@ impl endpoint::Session for Session {
     fn on_incoming_disposition(
         &mut self,
         disposition: Disposition,
-    ) -> Result<Option<Vec<Disposition>>, Self::Error> {
+    ) -> Result<Option<DispositionEchoes>, Self::Error> {
         let first = disposition.first;
-        let last = disposition.last.unwrap_or(first);
-
-        // The peer chooses a serial-number interval, not a loop bound. Work is
-        // proportional to our actual unsettled identities, including wraparound.
-        let width = last.wrapping_sub(first);
-        let mut matching_ids: Vec<_> = self
-            .delivery_tag_by_id
-            .keys()
-            .filter_map(|(role, id)| {
-                (role == &disposition.role && id.wrapping_sub(first) <= width).then_some(*id)
-            })
-            .collect();
-        matching_ids.sort_unstable_by_key(|id| id.wrapping_sub(first));
-
-        // A disposition frame may refer to deliveries on multiple links, each may be running
-        // in different mode. This counts the largest sections that can be echoed back together
-        if disposition.settled {
-            // If it is alrea
-            for delivery_id in matching_ids {
-                let key = (disposition.role.clone(), delivery_id);
-                if let Some((handle, delivery_tag)) = self.delivery_tag_by_id.remove(&key) {
-                    if let Some(link_handle) = self.link_by_input_handle.get_mut(&handle) {
-                        let _echo = link_handle.on_incoming_disposition(
-                            disposition.role.clone(),
-                            disposition.settled,
-                            disposition.state.clone(),
-                            delivery_tag,
-                        )?;
-                    }
-                }
+        let mut ids = self.matching_route_ids(&disposition.role, first, disposition.last);
+        ids.sort_unstable_by_key(|id| id.wrapping_sub(first));
+        let terminal = disposition
+            .state
+            .as_ref()
+            .is_some_and(|state| state.is_terminal());
+        let mut echoes = Vec::new();
+        for id in ids {
+            let key = (disposition.role.clone(), id);
+            let route = &self.delivery_tag_by_id[&key];
+            let echo = match self.link_by_input_handle.get_mut(&route.input) {
+                Some(relay) if relay.attachment_id() == route.attachment => relay
+                    .on_incoming_disposition(
+                        disposition.role.clone(),
+                        disposition.settled,
+                        disposition.state.clone(),
+                        route.tag.clone(),
+                    )?,
+                _ => false,
+            };
+            if echo {
+                echoes.push(id);
+            } else if disposition.settled || (disposition.role == Role::Receiver && terminal) {
+                self.retire_route(&key);
             }
-
-            Ok(None)
-        } else {
-            let mut delivery_ids = Vec::new();
-            for delivery_id in matching_ids {
-                let key = (disposition.role.clone(), delivery_id);
-                if let Some((handle, delivery_tag)) = self.delivery_tag_by_id.get(&key) {
-                    if let Some(link_handle) = self.link_by_input_handle.get_mut(handle) {
-                        // In mode Second, the receiver will first send a non-settled disposition,
-                        // and wait for sender's settled disposition
-                        let echo = link_handle.on_incoming_disposition(
-                            disposition.role.clone(),
-                            disposition.settled,
-                            disposition.state.clone(),
-                            delivery_tag.clone(),
-                        )?;
-
-                        if echo {
-                            delivery_ids.push(delivery_id);
-                        }
-                    }
-                }
-            }
-
-            // Chunking expects numeric order and must not span uint wraparound.
-            delivery_ids.sort_unstable();
-            let chunk_inds = consecutive_chunk_indices(&delivery_ids[..]);
-
-            let mut dispositions = Vec::with_capacity(chunk_inds.len());
-            let mut prev_ind = 0;
-            for ind in chunk_inds {
-                let slice = &delivery_ids[prev_ind..ind];
-                let disposition = Disposition {
-                    role: Role::Sender,
-                    first: slice[0],
-                    last: slice.last().copied(),
-                    settled: true,
-                    state: disposition.state.clone(),
-                    batchable: false,
-                };
-                dispositions.push(disposition);
-                prev_ind = ind;
-            }
-            Ok(Some(dispositions))
         }
+        // Coalesce consecutive IDs without spanning uint wraparound. Keep
+        // just one decoded state until the engine sends each separate echo.
+        echoes.sort_unstable();
+        Ok((!echoes.is_empty()).then(|| DispositionEchoes {
+            ids: echoes.into_iter().peekable(),
+            state: disposition.state,
+        }))
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
@@ -1095,8 +1119,7 @@ impl endpoint::Session for Session {
                 // may reuse, as qpid-proton drops a released link's
                 // deliveries from its session. The link keeps its own
                 // unsettled state for a resume.
-                self.delivery_tag_by_id
-                    .retain(|_, (handle, _)| *handle != input_handle);
+                self.retire_attachment_routes(output_handle.id);
                 // If the link is in `close_pending`, this detach answers the
                 // one the link sent itself; otherwise the peer detached the
                 // link on its own.
@@ -1311,7 +1334,7 @@ impl endpoint::Session for Session {
         attachment: AttachmentId,
         transfer: Transfer,
         payload: Payload,
-        queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Option<SessionOutgoingItem>, Self::Error> {
         // A transfer of an ended attachment is not buffered for a later
         // window either.
@@ -1362,7 +1385,22 @@ impl endpoint::Session for Session {
     fn on_outgoing_disposition(
         &mut self,
         disposition: Disposition,
+        attachment: Option<AttachmentId>,
     ) -> Result<SessionFrame, Self::Error> {
+        if disposition.settled {
+            let peer = match disposition.role {
+                Role::Sender => Role::Receiver,
+                Role::Receiver => Role::Sender,
+            };
+            for id in self.matching_route_ids(&peer, disposition.first, disposition.last) {
+                let key = (peer.clone(), id);
+                if attachment
+                    .is_none_or(|attachment| self.delivery_tag_by_id[&key].attachment == attachment)
+                {
+                    self.retire_route(&key);
+                }
+            }
+        }
         // Currently the sender cannot actively dispose any message
         // because the sender doesn't have access to the delivery_id
 
@@ -1466,21 +1504,80 @@ cfg_transaction! {
     }
 }
 
-fn consecutive_chunk_indices(delivery_ids: &[DeliveryNumber]) -> Vec<usize> {
-    delivery_ids
-        .windows(2)
-        .enumerate()
-        .filter_map(|(i, id)| {
-            if is_consecutive(&id[0], &id[1]) {
-                None
-            } else {
-                Some(i + 1)
-            }
-        })
-        .collect()
-}
-
 impl Session {
+    fn install_relay(&mut self, input: InputHandle, relay: LinkRelay<OutputAttachment>) {
+        if let Some(retired) = self.link_by_input_handle.insert(input, relay) {
+            self.retire_attachment_routes(retired.attachment_id());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_route(
+        &mut self,
+        role: Role,
+        id: DeliveryNumber,
+        input: InputHandle,
+        tag: DeliveryTag,
+    ) {
+        let attachment = self.link_by_input_handle[&input].attachment_id();
+        let permit = self.delivery_routes.admit().unwrap();
+        self.delivery_tag_by_id.insert(
+            (role, id),
+            DeliveryRoute {
+                input,
+                attachment,
+                tag,
+                _permit: permit,
+            },
+        );
+    }
+
+    fn retire_route(&mut self, key: &(Role, DeliveryNumber)) {
+        self.delivery_tag_by_id.remove(key);
+    }
+
+    fn retire_matching_routes(
+        &mut self,
+        mut matches: impl FnMut(&(Role, DeliveryNumber), &DeliveryRoute) -> bool,
+    ) {
+        let keys: Vec<_> = self
+            .delivery_tag_by_id
+            .iter()
+            .filter(|(key, route)| matches(key, route))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.retire_route(&key);
+        }
+    }
+
+    fn retire_attachment_routes(&mut self, attachment: AttachmentId) {
+        self.retire_matching_routes(|_, route| route.attachment == attachment);
+    }
+
+    fn matching_route_ids(
+        &self,
+        role: &Role,
+        first: DeliveryNumber,
+        last: Option<DeliveryNumber>,
+    ) -> Vec<DeliveryNumber> {
+        let width = last.unwrap_or(first).wrapping_sub(first);
+        if width == 0 {
+            return self
+                .delivery_tag_by_id
+                .contains_key(&(role.clone(), first))
+                .then_some(first)
+                .into_iter()
+                .collect();
+        }
+        self.delivery_tag_by_id
+            .keys()
+            .filter_map(|(side, id)| {
+                (side == role && id.wrapping_sub(first) <= width).then_some(*id)
+            })
+            .collect()
+    }
+
     fn note_incoming_transfer(&mut self) {
         self.next_incoming_id = self.next_incoming_id.wrapping_add(1);
         self.remote_outgoing_window = self.remote_outgoing_window.saturating_sub(1);
@@ -1495,7 +1592,14 @@ mod tests {
         num_messages_settled_by_disposition, Builder, Session, SessionFrame, SessionFrameBody,
         SessionOutgoingItem, SessionState, DEFAULT_WINDOW,
     };
-    use crate::endpoint::{OutgoingChannel, Session as _};
+    use crate::{
+        endpoint::{InputHandle, OutgoingChannel, Session as _},
+        link::LinkRelay,
+    };
+    use fe2o3_amqp_types::{
+        definitions::Role,
+        performatives::{Disposition, Transfer},
+    };
 
     fn mapped_session() -> Session {
         Builder::new()
@@ -1513,14 +1617,21 @@ mod tests {
         use crate::endpoint::InputHandle;
         use fe2o3_amqp_types::{definitions::Role, performatives::Disposition};
         let mut session = mapped_session();
-        for id in [0, 1, 4, u32::MAX - 1, u32::MAX] {
-            session
-                .delivery_tag_by_id
-                .insert((Role::Sender, id), (InputHandle(0), vec![1].into()));
+        for (role, id) in [0, 1, 4, u32::MAX - 1, u32::MAX]
+            .into_iter()
+            .map(|id| (Role::Sender, id))
+            .chain([(Role::Receiver, 0)])
+        {
+            session.delivery_tag_by_id.insert(
+                (role, id),
+                super::DeliveryRoute {
+                    input: InputHandle(0),
+                    attachment: crate::endpoint::AttachmentId::allocate(),
+                    tag: vec![1].into(),
+                    _permit: session.delivery_routes.admit().unwrap(),
+                },
+            );
         }
-        session
-            .delivery_tag_by_id
-            .insert((Role::Receiver, 0), (InputHandle(0), vec![2].into()));
         let mut frame = Disposition {
             role: Role::Sender,
             first: u32::MAX - 1,
@@ -1540,6 +1651,93 @@ mod tests {
         frame.last = Some(u32::MAX);
         session.on_incoming_disposition(frame).unwrap();
         assert_eq!(session.delivery_tag_by_id.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_continuation_retires_the_partial_delivery_route() {
+        use crate::{
+            link::{
+                state::{LinkFlowState, LinkFlowStateInner},
+                unsettled_store::Store,
+            },
+            Payload,
+        };
+        use fe2o3_amqp_types::definitions::ReceiverSettleMode;
+        for aborted in [true, false] {
+            let mut session = Builder::new()
+                .incoming_window(4)
+                .delivery_route_maximum(1)
+                .into_session(
+                    OutgoingChannel(0),
+                    SessionState::Mapped,
+                    Arc::new(OnceLock::new()),
+                );
+            let (tx, mut receiver) = tokio::sync::mpsc::channel(4);
+            let unsettled = Arc::new(Store::new(None, None).unwrap());
+            let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                initial_delivery_count: 0,
+                delivery_count: 0,
+                link_credit: 4,
+                available: 0,
+                drain: false,
+                properties: None,
+            }));
+            let relay = LinkRelay::new_receiver(tx, flow, unsettled, ReceiverSettleMode::Second)
+                .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+            session.install_relay(InputHandle(0), relay);
+            let mut first: Transfer = serde_amqp::from_slice(&[
+                0, 0x53, 0x14, 0xc0, 7, 4, 0x43, 0x43, 0xa0, 1, 0x55, 0x43,
+            ])
+            .unwrap();
+            first.more = true;
+            session
+                .on_incoming_transfer(first.clone(), Payload::new())
+                .await
+                .unwrap();
+            assert!(session.delivery_routes.admit().is_err());
+            drop(receiver.recv().await);
+            let mut continuation = first.clone();
+            continuation.more = false;
+            continuation.delivery_id = None;
+            continuation.delivery_tag = None;
+            continuation.message_format = None;
+            continuation.aborted = aborted;
+            continuation.settled = (!aborted).then_some(true);
+            session
+                .on_incoming_transfer(continuation, Payload::new())
+                .await
+                .unwrap();
+            assert!(session.delivery_tag_by_id.is_empty());
+            drop(receiver.recv().await);
+            first.delivery_id = Some(1);
+            first.delivery_tag = Some(vec![1].into());
+            first.more = false;
+            session
+                .on_incoming_transfer(first, Payload::new())
+                .await
+                .unwrap();
+            let relay = session.link_by_input_handle.get(&InputHandle(0)).unwrap();
+            let attachment = relay.attachment_id();
+            let disposition = Disposition {
+                role: Role::Receiver,
+                first: 1,
+                last: None,
+                settled: true,
+                state: None,
+                batchable: false,
+            };
+            session
+                .on_outgoing_disposition(
+                    disposition.clone(),
+                    Some(crate::endpoint::AttachmentId::allocate()),
+                )
+                .unwrap();
+            assert!(session.delivery_routes.admit().is_err());
+            session
+                .on_outgoing_disposition(disposition, Some(attachment))
+                .unwrap();
+            assert!(session.delivery_routes.admit().is_ok());
+        }
     }
 
     #[tokio::test]

@@ -1589,3 +1589,33 @@ plus the shared network::failure required-input adapter test and decoded-close
 controls. Native codec-change evidence at 00b7ae0f482a60a2d43000d7af2b9b89e3f9612a
 passed on macOS arm64; it is not evidence for this replacement, which is verified
 by the rebased integration run.
+
+### AMQP 1.0 memory ownership and Session delivery routes
+
+The Session counts both mapped delivery routes and outgoing first Transfers
+waiting for its peer's window. First-frame admission takes room before
+dispatch or changing the unsettled Store. The route follows the frame into the
+Session map. Incoming first Transfers reserve before relay enqueue. Abort and
+settling continuations resolve the active delivery's identity, including
+omitted ID and tag. Settlement and exact attachment retirement release routes.
+Disposition echoes share the range state and produce one frame at a time.
+
+Upstream assigns outbound delivery IDs when the Session forwards a frame.
+That remains the wire checkpoint. Upstream handles a resumed sender's explicit
+interruption with a nonclosing Detach and returns the detached endpoint. A
+route or Transfer frame refusal during resumed sending uses that Detach and
+returns both the original send refusal and any cleanup failure, preserving the
+response that refused the delivery.
+
+The Store can own a population permit supplied at original Attach. Relay,
+settlement and detached endpoint custody share that Store. The sender and
+transaction posting entry points also accept previously encoded Bytes through
+existing negotiated message-size, dispatch and settlement checks. The Transfer
+splitter checks both performatives before dispatch and advances one frame at a
+time.
+
+The fork regressions include
+`an_outstanding_first_transfer_reserves_the_last_route_before_fifo_handoff`,
+`a_terminal_continuation_retires_the_partial_delivery_route` and
+`detached_dispositions_use_only_the_original_live_session`. They exercise the
+zero-window queue, continued delivery retirement and detached settlement.

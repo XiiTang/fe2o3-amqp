@@ -27,6 +27,7 @@ use super::{LinkStateError, SendError, SessionStopReason};
 #[derive(Clone)]
 pub struct DeliveryInfo {
     pub(crate) identity: std::sync::Arc<()>,
+    pub(crate) attachment: crate::endpoint::AttachmentId,
     /// Delivery ID carried by the transfer frame
     pub(crate) delivery_id: DeliveryNumber,
 
@@ -79,6 +80,7 @@ impl<T> From<Delivery<T>> for DeliveryInfo {
             delivery_tag: delivery.delivery_tag,
             rcv_settle_mode: delivery.rcv_settle_mode,
             identity: delivery.identity.clone(),
+            attachment: delivery.attachment,
             _sealed: Sealed {},
         }
     }
@@ -91,6 +93,7 @@ impl<T> From<&Delivery<T>> for DeliveryInfo {
             delivery_tag: delivery.delivery_tag.clone(),
             rcv_settle_mode: delivery.rcv_settle_mode.clone(),
             identity: delivery.identity.clone(),
+            attachment: delivery.attachment,
             _sealed: Sealed {},
         }
     }
@@ -100,6 +103,7 @@ impl<T> From<&Delivery<T>> for DeliveryInfo {
 #[derive(Debug)]
 pub struct Delivery<T> {
     pub(crate) identity: std::sync::Arc<()>,
+    pub(crate) attachment: crate::endpoint::AttachmentId,
     /// Verify whether this message is bound to a link
     pub(crate) link_output_handle: Handle,
     pub(crate) delivery_id: DeliveryNumber,
@@ -158,6 +162,7 @@ impl<T> Delivery<T> {
         (
             DeliveryInfo {
                 identity: self.identity.clone(),
+                attachment: self.attachment,
                 delivery_id: self.delivery_id,
                 delivery_tag: self.delivery_tag,
                 rcv_settle_mode: self.rcv_settle_mode,

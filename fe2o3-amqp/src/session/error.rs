@@ -81,6 +81,12 @@ impl From<SessionStateError> for BeginError {
 /// Error with session operations
 #[derive(Debug, thiserror::Error)]
 pub enum SessionInnerError {
+    /// The Session could not admit an incoming delivery route.
+    #[error("Session delivery route limit of {maximum} reached")]
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
     /// An attached link exceeded its configured unsettled retention bound.
     #[error(transparent)]
     UnsettledCapacityExceeded(#[from] crate::link::UnsettledCapacityExceeded),
@@ -144,6 +150,7 @@ impl From<SessionStateError> for SessionInnerError {
 impl From<LinkRelayError> for SessionInnerError {
     fn from(error: LinkRelayError) -> Self {
         match error {
+            LinkRelayError::DeliveryRouteLimit { maximum } => Self::DeliveryRouteLimit { maximum },
             LinkRelayError::UnsettledCapacityExceeded(error) => {
                 Self::UnsettledCapacityExceeded(error)
             }
@@ -158,6 +165,12 @@ impl From<LinkRelayError> for SessionInnerError {
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The Session could not admit an incoming delivery route.
+    #[error("Session delivery route limit of {maximum} reached")]
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
     /// An attached link exceeded its configured unsettled retention bound.
     #[error(transparent)]
     UnsettledCapacityExceeded(#[from] crate::link::UnsettledCapacityExceeded),
@@ -212,6 +225,9 @@ pub enum Error {
 impl From<SessionInnerError> for Error {
     fn from(error: SessionInnerError) -> Self {
         match error {
+            SessionInnerError::DeliveryRouteLimit { maximum } => {
+                Self::DeliveryRouteLimit { maximum }
+            }
             SessionInnerError::UnsettledCapacityExceeded(error) => {
                 Self::UnsettledCapacityExceeded(error)
             }
@@ -238,6 +254,7 @@ impl From<SessionInnerError> for Error {
 impl From<LinkRelayError> for Error {
     fn from(error: LinkRelayError) -> Self {
         match error {
+            LinkRelayError::DeliveryRouteLimit { maximum } => Self::DeliveryRouteLimit { maximum },
             LinkRelayError::UnsettledCapacityExceeded(error) => {
                 Self::UnsettledCapacityExceeded(error)
             }

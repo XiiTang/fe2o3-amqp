@@ -14,6 +14,29 @@ use super::{
     *,
 };
 
+#[derive(Default)]
+struct TransferContinuation {
+    template: Option<Transfer>,
+    payload: Payload,
+    room: usize,
+}
+
+impl Iterator for TransferContinuation {
+    type Item = (Transfer, Payload);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.payload.len() <= self.room {
+            let mut transfer = self.template.take()?;
+            transfer.more = false;
+            return Some((transfer, std::mem::take(&mut self.payload)));
+        }
+        Some((
+            self.template.as_ref()?.clone(),
+            self.payload.split_to(self.room),
+        ))
+    }
+}
+
 impl<T> SenderLink<T>
 where
     T: Into<TargetArchetype>
@@ -77,106 +100,97 @@ where
             .clone()
             .ok_or(LinkStateError::IllegalState)?;
         tokio::pin!(detached);
-        for (transfer, payload) in self.split_transfer(transfer, payload)? {
-            let frame = LinkFrame::Transfer {
+        let ((transfer, payload), rest) = self.split_transfer(transfer, payload)?;
+        let room = match self
+            .reserve_transfer(writer, &mut detached, payload.len())
+            .await
+        {
+            Ok(room) => room,
+            Err(cause) => return Err(self.interrupted(cause)),
+        };
+        let first = room.admit_first(&transfer)?;
+        first.send(LinkFrame::Transfer {
+            window_slot: None,
+            queue_slot: None,
+            input_handle: input_handle.clone(),
+            attachment: attachment.id,
+            performative: transfer,
+            payload,
+        });
+        for (transfer, payload) in rest {
+            let room = match self
+                .reserve_transfer(writer, &mut detached, payload.len())
+                .await
+            {
+                Ok(room) => room,
+                Err(cause) => return Err(self.interrupted(cause)),
+            };
+            room.send(LinkFrame::Transfer {
                 window_slot: None,
                 queue_slot: None,
                 input_handle: input_handle.clone(),
                 attachment: attachment.id,
                 performative: transfer,
                 payload,
-            };
-            if let Err(cause) = self.hand_over(writer, &mut detached, frame).await {
-                return Err(self.interrupted(cause));
-            }
+            });
         }
         Ok(())
     }
 
-    /// The frames a delivery's transfer and payload go out in, in order. Every
-    /// transfer a link hands to the session is split here: new deliveries
-    /// (`send_delivery`), and resumed, restated and aborted ones
-    /// (`send_resuming_transfer`).
+    /// Plan one first frame and a lazy cursor over the continuation payload.
+    /// Check both performatives before handing off any part of this delivery.
     fn split_transfer(
         &self,
         mut transfer: Transfer,
         mut payload: Payload,
-    ) -> Result<Vec<(Transfer, Payload)>, LinkStateError> {
-        let mut frames = Vec::new();
-
-        // The connection engine publishes the negotiated encoder max frame
-        // length before the connection handle is created; links are only
-        // attached after the connection is opened, so the value is always
-        // populated. Per AMQP 1.0 §2.7.1 `max-frame-size` is directional: a
-        // peer MUST NOT send frames larger than its partner can accept, so
-        // the outbound limit is the remote's advertised value as enforced by
-        // the transport encoder (see `ConnectionEngine::max_frame_size`).
-        //
-        // Maximum payload bytes per transfer frame. The frame body (serialized
-        // transfer performative + payload) must fit within the encoder's
-        // `max_frame_body_size` (i.e. `self.max_frame_size - 4`): the 4-byte
-        // frame header (doff, type, channel) is written by the encoder and the
-        // 4-byte size prefix is added by the length-delimited codec, so a
-        // frame that respects this bound never exceeds the negotiated max
-        // frame size. The delivery-id is only assigned by the session *after*
-        // the link splits, so its worst-case size (a uint, 0x70 + 4 bytes) is
-        // reserved to guarantee that the first frame still fits. The transfer
-        // is measured in place with the worst-case delivery-id set (and
-        // restored afterwards) so the real serializer decides the list
-        // encoding; `serialized_size` computes the size without allocating a
-        // buffer. The first frame of a split delivery is sent with `more=true`
-        // (the single-frame branch below explicitly resets it to `false`).
-        transfer.more = true;
-        let orig_delivery_id = transfer.delivery_id; // None on all send paths
+    ) -> Result<((Transfer, Payload), TransferContinuation), LinkStateError> {
+        let maximum = self
+            .max_frame_size
+            .saturating_add(4)
+            .min(crate::session::transfer_queue::MAX_FRAME_PAYLOAD + 1024);
+        let measure = |transfer: &Transfer| {
+            serialized_size(transfer).map_err(|_| LinkStateError::IllegalState)
+        };
+        let room = |performative: usize, pending: bool| {
+            let required = performative.saturating_add(8);
+            maximum
+                .checked_sub(required)
+                .filter(|room| !pending || *room != 0)
+                .map(|room| room.min(crate::session::transfer_queue::MAX_FRAME_PAYLOAD))
+                .ok_or(LinkStateError::FrameSizeExceeded {
+                    maximum,
+                    observed: required.saturating_add(usize::from(pending)),
+                })
+        };
+        // The Session assigns the delivery ID after splitting. Account for
+        // its largest encoding with the actual serializer.
+        let delivery_id = transfer.delivery_id;
         transfer.delivery_id = Some(u32::MAX);
-        let performative_size =
-            serialized_size(&transfer).map_err(|_| LinkStateError::IllegalState)?; // This should not happen
-        transfer.delivery_id = orig_delivery_id;
-        // A frame is also bounded by what the session's transfer queue
-        // retains per frame: a peer that omits max-frame-size accepts frames
-        // of any size, which the queue could never take.
-        let max_payload = (self.max_frame_size - 4 - performative_size)
-            .min(crate::session::transfer_queue::MAX_FRAME_PAYLOAD);
-
-        // Split the payload so that every transfer frame fits within the
-        // negotiated max frame size and the queue, keeping the session's
-        // transfer-id and window accounting consistent with the frames
-        // actually sent.
-        let more = payload.len() > max_payload;
-        if !more {
-            transfer.more = false;
-            frames.push((transfer, payload));
-        } else {
-            // The first frame
-            let partial = payload.split_to(max_payload);
-            transfer.more = true;
-            frames.push((transfer.clone(), partial));
-
-            // AMQP 1.0 §2.7.5: on continuation transfers the delivery-id may be
-            // omitted and the delivery-tag / message-format can only be omitted.
-            // Clear them *before* the loop so the last transfer is also cleared
-            // even when there is no middle frame (i.e. the delivery spans exactly
-            // two frames).
-            transfer.delivery_tag = None;
-            transfer.message_format = None;
-            transfer.settled = None;
-            transfer.rcv_settle_mode = None;
-
-            // The transfers in the middle
-            while payload.len() > max_payload {
-                let partial = payload.split_to(max_payload);
-                frames.push((transfer.clone(), partial));
-            }
-
-            // The last transfer
-            // For messages that are too large to fit within the maximum frame size, additional
-            // data MAY be trans- ferred in additional transfer frames by setting the more flag on
-            // all but the last transfer frame
-            transfer.more = false;
-            frames.push((transfer, payload));
+        transfer.more = false;
+        let single = room(measure(&transfer)?, !payload.is_empty())?;
+        if payload.len() <= single {
+            transfer.delivery_id = delivery_id;
+            return Ok(((transfer, payload), TransferContinuation::default()));
         }
-
-        Ok(frames)
+        transfer.more = true;
+        let first_room = room(measure(&transfer)?, true)?;
+        transfer.delivery_id = delivery_id;
+        let mut continuation = transfer.clone();
+        continuation.delivery_id = None;
+        continuation.delivery_tag = None;
+        continuation.message_format = None;
+        continuation.settled = None;
+        continuation.rcv_settle_mode = None;
+        let continuation_room = room(measure(&continuation)?, true)?;
+        let first_payload = payload.split_to(first_room);
+        Ok((
+            (transfer, first_payload),
+            TransferContinuation {
+                template: Some(continuation),
+                payload,
+                room: continuation_room,
+            },
+        ))
     }
 
     /// Sends a new delivery. This is the one place a delivery takes link
@@ -275,8 +289,7 @@ where
             .input_handle
             .clone()
             .ok_or(LinkStateError::IllegalState)?;
-        let mut frames = self.split_transfer(transfer, payload)?.into_iter();
-        let (mut first, first_payload) = frames.next().ok_or(LinkStateError::IllegalState)?;
+        let ((mut first, first_payload), frames) = self.split_transfer(transfer, payload)?;
         tokio::pin!(detached);
         let registered = !matches!(registration, Registration::None);
         let moved = matches!(registration, Registration::Move(_));
@@ -328,6 +341,7 @@ where
                     Registration::None => {}
                 }
             }
+            let room = room.admit_first(&first)?;
             let Some(tag) = self.flow_state.try_consume(1) else {
                 // A drain took the credit while the frame waited for room.
                 continue;
@@ -552,21 +566,20 @@ where
         .map(|_| ())
     }
 
-    /// Hands `frame` to the session queue, unless the peer's detach, or the
-    /// session's stop, comes first.
-    async fn hand_over<Fut>(
+    /// Reserves queue room unless peer Detach or Session stop comes first.
+    async fn reserve_transfer<Fut>(
         &self,
         writer: &crate::session::transfer_queue::Sender,
         detached: &mut std::pin::Pin<&mut Fut>,
-        frame: LinkFrame,
-    ) -> Result<(), Stopped>
+        len: usize,
+    ) -> Result<crate::session::transfer_queue::Room, Stopped>
     where
         Fut: Future<Output = Option<LinkFrame>> + Send,
     {
         tokio::select! {
             biased;
             frame = detached.as_mut() => Err(Stopped::Detached(frame)), // cancel safe
-            sent = writer.send(frame) => sent.map_err(|_| Stopped::Session), // cancel safe
+            room = writer.reserve(len) => room.map_err(|_| Stopped::Session), // cancel safe
         }
     }
 
@@ -751,6 +764,10 @@ where
 
                 send_disposition(
                     writer,
+                    self.output_handle
+                        .as_ref()
+                        .ok_or(IllegalLinkStateError::IllegalState)?
+                        .id,
                     delivery_id,
                     None,
                     settled,
@@ -803,6 +820,10 @@ where
                             if delivery_id - first_id > 1 {
                                 send_disposition(
                                     writer,
+                                    self.output_handle
+                                        .as_ref()
+                                        .ok_or(IllegalLinkStateError::IllegalState)?
+                                        .id,
                                     first_id,
                                     None,
                                     settled,
@@ -820,6 +841,10 @@ where
                             if delivery_id - last_id > 1 {
                                 send_disposition(
                                     writer,
+                                    self.output_handle
+                                        .as_ref()
+                                        .ok_or(IllegalLinkStateError::IllegalState)?
+                                        .id,
                                     first_id,
                                     Some(last_id),
                                     settled,
@@ -838,6 +863,10 @@ where
                 if let (Some(first_id), None) = (first, last) {
                     send_disposition(
                         writer,
+                        self.output_handle
+                            .as_ref()
+                            .ok_or(IllegalLinkStateError::IllegalState)?
+                            .id,
                         first_id,
                         None,
                         settled,
@@ -864,6 +893,7 @@ fn stopped(session_stop_reason: &OnceLock<SessionStopReason>) -> LinkStateError 
 #[inline]
 async fn send_disposition(
     writer: &crate::session::transfer_queue::Sender,
+    attachment: crate::endpoint::AttachmentId,
     first: DeliveryNumber,
     last: Option<DeliveryNumber>,
     settled: bool,
@@ -879,7 +909,7 @@ async fn send_disposition(
         state,
         batchable,
     };
-    let frame = LinkFrame::Disposition(disposition);
+    let frame = LinkFrame::Disposition(disposition, attachment);
     writer
         .send(frame)
         .await

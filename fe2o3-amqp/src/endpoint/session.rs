@@ -113,7 +113,7 @@ pub(crate) trait Session {
     fn on_incoming_disposition(
         &mut self,
         disposition: Disposition,
-    ) -> Result<Option<Vec<Disposition>>, Self::Error>;
+    ) -> Result<Option<crate::session::DispositionEchoes>, Self::Error>;
 
     /// Handle an incoming detach. Returns the detach to send back, with the
     /// attachment it ends, when the peer detached the link on its own, or
@@ -167,12 +167,13 @@ pub(crate) trait Session {
         attachment: AttachmentId,
         transfer: Transfer,
         payload: Payload,
-        queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Option<SessionOutgoingItem>, Self::Error>;
 
     fn on_outgoing_disposition(
         &mut self,
         disposition: Disposition,
+        attachment: Option<AttachmentId>,
     ) -> Result<SessionFrame, Self::Error>;
 
     /// Send a detach frame out and release the link's bookkeeping.

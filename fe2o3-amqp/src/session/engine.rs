@@ -241,7 +241,7 @@ where
                     .on_incoming_transfer(performative, payload)
                     .await?
                 {
-                    let frame = self.session.on_outgoing_disposition(disposition)?;
+                    let frame = self.session.on_outgoing_disposition(disposition, None)?;
                     self.outgoing.send(frame).await.map_err(|_| {
                         SessionInnerError::ConnectionStopped(connection_stop_reason_or_closed(
                             self.session.connection_stop_reason(),
@@ -263,7 +263,8 @@ where
             SessionFrameBody::Disposition(disposition) => {
                 if let Some(dispositions) = self.session.on_incoming_disposition(disposition)? {
                     for disposition in dispositions {
-                        let disposition = self.session.on_outgoing_disposition(disposition)?;
+                        let disposition =
+                            self.session.on_outgoing_disposition(disposition, None)?;
                         self.outgoing
                             .send(disposition)
                             .await
@@ -411,7 +412,7 @@ where
                 self.session.deallocate_link(&attachment);
             }
             SessionControl::Disposition(disposition) => {
-                let disposition = self.session.on_outgoing_disposition(disposition)?;
+                let disposition = self.session.on_outgoing_disposition(disposition, None)?;
                 self.outgoing
                     .send(disposition)
                     .await
@@ -497,9 +498,9 @@ where
                 payload,
                 queue_slot,
             )?,
-            LinkFrame::Disposition(disposition) => self
+            LinkFrame::Disposition(disposition, attachment) => self
                 .session
-                .on_outgoing_disposition(disposition)
+                .on_outgoing_disposition(disposition, Some(attachment))
                 .map(SessionOutgoingItem::SingleFrame)
                 .map(Some)?,
             LinkFrame::Detach(detach, attachment) => self
@@ -540,6 +541,14 @@ where
         match kind {
             SessionInnerError::UnsettledCapacityExceeded(cause) => {
                 self.session.report_unsettled_capacity(cause);
+                self.end_session(Some(Error::new(
+                    AmqpError::ResourceLimitExceeded,
+                    None,
+                    None,
+                )))
+                .await
+            }
+            SessionInnerError::DeliveryRouteLimit { .. } => {
                 self.end_session(Some(Error::new(
                     AmqpError::ResourceLimitExceeded,
                     None,
@@ -816,7 +825,8 @@ where
                         Ok(running) => {
                             if !matches!(
                                 outcome,
-                                Err(SessionInnerError::UnsettledCapacityExceeded(_))
+                                Err(SessionInnerError::UnsettledCapacityExceeded(_)
+                                    | SessionInnerError::DeliveryRouteLimit { .. })
                             ) {
                                 outcome = Err(error);
                             }
@@ -827,12 +837,14 @@ where
                             // disappears during the End exchange.
                             if !matches!(
                                 outcome,
-                                Err(SessionInnerError::UnsettledCapacityExceeded(_))
+                                Err(SessionInnerError::UnsettledCapacityExceeded(_)
+                                    | SessionInnerError::DeliveryRouteLimit { .. })
                             ) {
                                 outcome = Err(
                                     if matches!(
                                         error,
                                         SessionInnerError::UnsettledCapacityExceeded(_)
+                                            | SessionInnerError::DeliveryRouteLimit { .. }
                                     ) {
                                         error
                                     } else {
@@ -866,6 +878,9 @@ where
                 SessionStopReason::RemoteEndedWithError(error.clone())
             }
             Err(SessionInnerError::RemoteEnded) => SessionStopReason::RemoteEnded,
+            Err(SessionInnerError::DeliveryRouteLimit { maximum }) => {
+                SessionStopReason::DeliveryRouteLimit { maximum: *maximum }
+            }
             Err(SessionInnerError::UnsettledCapacityExceeded(cause)) => {
                 SessionStopReason::UnsettledCapacityExceeded(cause.clone())
             }
@@ -1286,7 +1301,14 @@ mod detached_attachment_tests {
             performative,
             payload: Payload::from_static(b"data"),
             window_slot: None,
-            queue_slot: Some(permit.clone().try_acquire_owned().unwrap()),
+            queue_slot: Some(crate::session::transfer_queue::TransferSlots {
+                bytes: permit.clone().try_acquire_owned().unwrap(),
+                route: Some(
+                    crate::session::transfer_queue::Routes::new(1)
+                        .admit()
+                        .unwrap(),
+                ),
+            }),
         }
     }
     fn stale(kind: Stale, attachment: AttachmentId, permit: &Arc<Semaphore>) -> LinkFrame {
@@ -1574,7 +1596,12 @@ mod refused_transfer_tests {
                 coordinator::ControlLinkAcceptor, manager::TransactionManager, session::TxnSession,
             };
             let (control, _rx) = mpsc::channel(2);
-            let (outgoing, _rx2) = crate::session::transfer_queue::channel(2);
+            let (outgoing, _rx2) = crate::session::transfer_queue::channel(
+                2,
+                crate::session::transfer_queue::Routes::new(
+                    crate::session::transfer_queue::Routes::DEFAULT,
+                ),
+            );
             exercise(
                 |session| TxnSession {
                     session,
@@ -1590,7 +1617,12 @@ mod refused_transfer_tests {
             .await;
             let (listener, mut notices) = mpsc::channel(2);
             let (control, _rx) = mpsc::channel(2);
-            let (outgoing, _rx2) = crate::session::transfer_queue::channel(2);
+            let (outgoing, _rx2) = crate::session::transfer_queue::channel(
+                2,
+                crate::session::transfer_queue::Routes::new(
+                    crate::session::transfer_queue::Routes::DEFAULT,
+                ),
+            );
             exercise(
                 |session| TxnSession {
                     session: crate::acceptor::session::ListenerSession {
@@ -1754,9 +1786,11 @@ mod end_drain_tests {
             } else {
                 Role::Receiver
             };
-            session.delivery_tag_by_id.insert(
-                (role, handle as u32),
-                (InputHandle(handle as u32), vec![handle as u8].into()),
+            session.seed_route(
+                role,
+                handle as u32,
+                InputHandle(handle as u32),
+                vec![handle as u8].into(),
             );
         }
         Harness {

@@ -111,7 +111,7 @@ impl ControlTracker {
             after_answer: std::sync::Mutex::new(None),
             snapshot: std::sync::Mutex::new(ControlReceipt {
                 facts: Box::new(ControlReceiptFacts {
-                            attachment: None,
+                    attachment: None,
                     complete_fence: None,
                     detach_sequence: None,
                     answered: None,
@@ -131,7 +131,10 @@ impl ControlTracker {
     }
     pub(crate) fn first_admitted(&self, attachment: crate::endpoint::AttachmentId) {
         let mut snapshot = self.0.snapshot.lock().unwrap();
-        assert!(snapshot.facts.attachment.is_none(), "one attachment per control command");
+        assert!(
+            snapshot.facts.attachment.is_none(),
+            "one attachment per control command"
+        );
         snapshot.facts.attachment = Some(ControlAttachment(attachment));
     }
     pub(crate) fn complete_admitted(&self) {
@@ -609,7 +612,7 @@ impl SenderInner<ControlLink> {
                         });
                     }
                     Some(link::LinkFrame::Flow(..)) => {},
-                    Some(link::LinkFrame::Attach(_)|link::LinkFrame::Disposition(_)) =>
+                    Some(link::LinkFrame::Attach(_)|link::LinkFrame::Disposition(..)) =>
                         return Err(ControllerSendError::NonTerminalDeliveryState),
                     Some(link::LinkFrame::Transfer { .. }|link::LinkFrame::Acquisition(_)) =>
                         return Err(ControllerSendError::IllegalDeliveryState),
@@ -712,9 +715,7 @@ mod tests {
                     )
                     .with_output_handle(OutputAttachment::for_tests(0));
                     session.link_by_input_handle.insert(InputHandle(0), relay);
-                    session
-                        .delivery_tag_by_id
-                        .insert((Role::Receiver, 7), (InputHandle(0), tag.clone()));
+                    session.seed_route(Role::Receiver, 7, InputHandle(0), tag.clone());
                     let thread_state = state.clone();
                     let owned_store = store.clone();
                     let thread = std::thread::spawn(move || {

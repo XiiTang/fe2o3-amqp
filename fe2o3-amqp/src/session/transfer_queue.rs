@@ -1,8 +1,10 @@
 //! Bound encoded transfers while a peer closes its session receive window.
 //! Waiting publishers retain their own input; the session driver keeps running.
 use crate::link::LinkFrame;
+use crate::link::LinkStateError;
+use fe2o3_amqp_types::performatives::Transfer;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 const RETAINED_BYTES: usize = 32 * 1024 * 1024;
 /// What a transfer frame retains beyond its payload.
 const FRAME_OVERHEAD: usize = 1024;
@@ -13,9 +15,46 @@ const FRAME_OVERHEAD: usize = 1024;
 pub(crate) const MAX_FRAME_PAYLOAD: usize = RETAINED_BYTES - FRAME_OVERHEAD;
 
 #[derive(Clone, Debug)]
+pub(crate) struct Routes {
+    permits: Arc<Semaphore>,
+    maximum: usize,
+}
+
+impl Routes {
+    pub(crate) const DEFAULT: usize = 65_536;
+
+    pub(crate) fn new(maximum: usize) -> Self {
+        let maximum = maximum.min(Semaphore::MAX_PERMITS);
+        Self {
+            permits: Arc::new(Semaphore::new(maximum)),
+            maximum,
+        }
+    }
+
+    pub(crate) fn admit(&self) -> Result<OwnedSemaphorePermit, usize> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| self.maximum)
+    }
+}
+
+/// Whether a first Transfer leaves an identity for later settlement.
+pub(crate) fn needs_route(transfer: &Transfer) -> bool {
+    transfer.delivery_tag.is_some() && !transfer.aborted && !transfer.settled.unwrap_or(false)
+}
+
+#[derive(Debug)]
+pub(crate) struct TransferSlots {
+    pub(crate) bytes: OwnedSemaphorePermit,
+    pub(crate) route: Option<OwnedSemaphorePermit>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Sender {
     tx: mpsc::Sender<LinkFrame>,
     bytes: Arc<Semaphore>,
+    routes: Routes,
 }
 /// The queue refused a transfer frame: it is closed.
 #[derive(Debug)]
@@ -25,44 +64,89 @@ pub(crate) struct Refused;
 pub(crate) struct Room {
     bytes: tokio::sync::OwnedSemaphorePermit,
     slot: mpsc::OwnedPermit<LinkFrame>,
+    routes: Routes,
 }
 impl Room {
     /// Hands `frame`, a transfer, to the queue.
-    pub(crate) fn send(self, mut frame: LinkFrame) {
-        if let LinkFrame::Transfer { queue_slot, .. } = &mut frame {
-            *queue_slot = Some(self.bytes);
+    pub(crate) fn send(self, frame: LinkFrame) {
+        let LinkFrame::Transfer { performative, .. } = &frame else {
+            unreachable!("transfer room is used only by a Transfer");
+        };
+        assert!(
+            !needs_route(performative),
+            "routed first Transfer uses first-frame admission"
+        );
+        Admitted {
+            room: self,
+            route: None,
         }
-        self.slot.send(frame);
+        .send(frame);
+    }
+
+    pub(crate) fn admit_first(self, transfer: &Transfer) -> Result<Admitted, LinkStateError> {
+        let route = needs_route(transfer)
+            .then(|| {
+                self.routes
+                    .admit()
+                    .map_err(|maximum| LinkStateError::DeliveryRouteLimit { maximum })
+            })
+            .transpose()?;
+        Ok(Admitted { room: self, route })
     }
 }
-pub(crate) fn channel(capacity: usize) -> (Sender, mpsc::Receiver<LinkFrame>) {
+
+pub(crate) struct Admitted {
+    room: Room,
+    route: Option<OwnedSemaphorePermit>,
+}
+
+impl Admitted {
+    pub(crate) fn send(self, mut frame: LinkFrame) {
+        let LinkFrame::Transfer {
+            queue_slot,
+            performative,
+            ..
+        } = &mut frame
+        else {
+            unreachable!("first-frame admission is used only by a Transfer");
+        };
+        assert_eq!(self.route.is_some(), needs_route(performative));
+        *queue_slot = Some(TransferSlots {
+            bytes: self.room.bytes,
+            route: self.route,
+        });
+        self.room.slot.send(frame);
+    }
+}
+pub(crate) fn channel(capacity: usize, routes: Routes) -> (Sender, mpsc::Receiver<LinkFrame>) {
     let (tx, rx) = mpsc::channel(capacity);
-    (Sender::from(tx), rx)
+    (
+        Sender {
+            routes,
+            ..Sender::from(tx)
+        },
+        rx,
+    )
 }
 impl From<mpsc::Sender<LinkFrame>> for Sender {
     fn from(tx: mpsc::Sender<LinkFrame>) -> Self {
         Self {
             tx,
             bytes: Arc::new(Semaphore::new(RETAINED_BYTES)),
+            routes: Routes::new(Routes::DEFAULT),
         }
     }
 }
 impl Sender {
+    pub(crate) fn routes(&self) -> Routes {
+        self.routes.clone()
+    }
+
     pub async fn send(&self, frame: LinkFrame) -> Result<(), mpsc::error::SendError<LinkFrame>> {
-        if let LinkFrame::Transfer {
-            payload,
-            queue_slot: None,
-            ..
-        } = &frame
-        {
-            return match self.reserve(payload.len()).await {
-                Ok(room) => {
-                    room.send(frame);
-                    Ok(())
-                }
-                Err(Refused) => Err(mpsc::error::SendError(frame)),
-            };
-        }
+        assert!(
+            !matches!(frame, LinkFrame::Transfer { .. }),
+            "Transfers use reserved queue room"
+        );
         self.tx.send(frame).await
     }
     /// Room for one transfer frame of `payload_len` bytes: its share of the
@@ -75,32 +159,21 @@ impl Sender {
             permit = self.bytes.clone().acquire_many_owned(size as u32) => permit.map_err(|_| Refused)?,
         };
         let slot = self.tx.clone().reserve_owned().await.map_err(|_| Refused)?;
-        Ok(Room { bytes, slot })
+        Ok(Room {
+            bytes,
+            slot,
+            routes: self.routes.clone(),
+        })
     }
     #[allow(
         clippy::result_large_err,
         reason = "preserve the unsent inline frame without allocating on queue refusal"
     )]
-    pub fn try_send(
-        &self,
-        mut frame: LinkFrame,
-    ) -> Result<(), mpsc::error::TrySendError<LinkFrame>> {
-        if let LinkFrame::Transfer {
-            payload,
-            queue_slot,
-            ..
-        } = &mut frame
-        {
-            if queue_slot.is_none() {
-                let Some(size) = retained(payload.len()) else {
-                    return Err(mpsc::error::TrySendError::Full(frame));
-                };
-                match self.bytes.clone().try_acquire_many_owned(size as u32) {
-                    Ok(permit) => *queue_slot = Some(permit),
-                    Err(_) => return Err(mpsc::error::TrySendError::Full(frame)),
-                }
-            }
-        }
+    pub fn try_send(&self, frame: LinkFrame) -> Result<(), mpsc::error::TrySendError<LinkFrame>> {
+        assert!(
+            !matches!(frame, LinkFrame::Transfer { .. }),
+            "Transfers use reserved queue room"
+        );
         self.tx.try_send(frame)
     }
 }
@@ -126,12 +199,20 @@ mod tests {
     };
     use fe2o3_amqp_types::performatives::Detach;
     use std::sync::OnceLock;
+    async fn send_transfer(writer: &Sender, frame: LinkFrame) -> Result<(), Refused> {
+        let LinkFrame::Transfer { payload, .. } = &frame else {
+            unreachable!()
+        };
+        writer.reserve(payload.len()).await?.send(frame);
+        Ok(())
+    }
     /// A transfer on output handle 0, of `attachment`.
     fn transfer_of(attachment: AttachmentId, id: u32) -> LinkFrame {
         let mut performative: fe2o3_amqp_types::performatives::Transfer =
             serde_amqp::from_slice(&[0, 0x53, 0x14, 0xc0, 7, 4, 0x43, 0x43, 0xa0, 1, 0x55, 0x43])
                 .unwrap();
         performative.delivery_id = Some(id);
+        performative.settled = Some(true);
         performative.delivery_tag = Some(vec![id as u8].into());
         LinkFrame::Transfer {
             input_handle: InputHandle(0),
@@ -153,6 +234,7 @@ mod tests {
         let writer = Sender {
             tx,
             bytes: bytes.clone(),
+            routes: Routes::new(Routes::DEFAULT),
         };
         let mut session = Session::builder().into_session(
             OutgoingChannel(0),
@@ -161,7 +243,9 @@ mod tests {
         );
         let attachment = session.allocate_link("link".into(), None).unwrap();
         for id in 0..2 {
-            writer.send(transfer_of(attachment.id, id)).await.unwrap();
+            send_transfer(&writer, transfer_of(attachment.id, id))
+                .await
+                .unwrap();
             let LinkFrame::Transfer {
                 input_handle,
                 attachment,
@@ -180,7 +264,7 @@ mod tests {
         }
         assert_eq!(bytes.available_permits(), 0);
         assert_eq!(session.remote_incoming_window_exhausted_buffer.len(), 2);
-        let waiting = writer.send(transfer_of(attachment.id, 2));
+        let waiting = send_transfer(&writer, transfer_of(attachment.id, 2));
         tokio::pin!(waiting);
         assert!(matches!(
             futures_util::poll!(&mut waiting),
@@ -220,17 +304,79 @@ mod tests {
         assert_eq!(bytes.available_permits(), 2 * 1028);
     }
     #[tokio::test]
+    async fn an_outstanding_first_transfer_reserves_the_last_route_before_fifo_handoff() {
+        let routes = Routes::new(1);
+        let (tx, mut rx) = channel(2, routes.clone());
+        let mut session = Session::builder().into_session_with_routes(
+            OutgoingChannel(0),
+            SessionState::Mapped,
+            Arc::new(OnceLock::new()),
+            routes.clone(),
+        );
+        let attachment = session.allocate_link("link".into(), None).unwrap();
+        let mut first = transfer_of(attachment.id, 0);
+        if let LinkFrame::Transfer { performative, .. } = &mut first {
+            performative.settled = None;
+            tx.reserve(4)
+                .await
+                .unwrap()
+                .admit_first(performative)
+                .unwrap()
+                .send(first);
+        }
+        let LinkFrame::Transfer {
+            input_handle,
+            attachment: id,
+            performative,
+            payload,
+            queue_slot,
+            ..
+        } = rx.recv().await.unwrap()
+        else {
+            panic!("first Transfer")
+        };
+        assert!(session
+            .on_outgoing_transfer(input_handle, id, performative, payload, queue_slot)
+            .unwrap()
+            .is_none());
+        let second = transfer_of(attachment.id, 1);
+        let LinkFrame::Transfer {
+            mut performative, ..
+        } = second
+        else {
+            unreachable!()
+        };
+        performative.settled = None;
+        assert!(matches!(
+            tx.reserve(4).await.unwrap().admit_first(&performative),
+            Err(LinkStateError::DeliveryRouteLimit { maximum: 1 })
+        ));
+        session.remote_incoming_window = 1;
+        assert_eq!(
+            session
+                .prepare_session_frames_from_buffered_transfers(Vec::new())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(routes.admit().is_err());
+        drop(session);
+        assert!(routes.admit().is_ok());
+    }
+
+    #[tokio::test]
     async fn cancellation_and_session_stop_release_waiters_and_byte_reservations() {
         let (tx, mut rx) = mpsc::channel(1);
         let bytes = Arc::new(Semaphore::new(1028));
         let writer = Sender {
             tx,
             bytes: bytes.clone(),
+            routes: Routes::new(Routes::DEFAULT),
         };
-        writer.send(transfer(0)).await.unwrap();
+        send_transfer(&writer, transfer(0)).await.unwrap();
         let retained = rx.recv().await.unwrap();
         {
-            let waiting = writer.send(transfer(1));
+            let waiting = send_transfer(&writer, transfer(1));
             tokio::pin!(waiting);
             assert!(matches!(
                 futures_util::poll!(&mut waiting),
@@ -238,7 +384,7 @@ mod tests {
             ));
         }
         assert_eq!(bytes.available_permits(), 0);
-        let waiting = writer.send(transfer(2));
+        let waiting = send_transfer(&writer, transfer(2));
         tokio::pin!(waiting);
         assert!(matches!(
             futures_util::poll!(&mut waiting),

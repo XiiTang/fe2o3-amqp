@@ -184,7 +184,9 @@ impl TxnCoordinator {
                     let _ = self.inner.close_with_error(Some(error)).await;
                     Running::Stop
                 }
-                crate::link::LinkStateError::IllegalState => {
+                crate::link::LinkStateError::IllegalState
+                | crate::link::LinkStateError::DeliveryRouteLimit { .. }
+                | crate::link::LinkStateError::FrameSizeExceeded { .. } => {
                     #[cfg(feature = "tracing")]
                     tracing::error!(?error);
                     #[cfg(feature = "log")]

@@ -139,6 +139,12 @@ where
             .delivery_tag
             .ok_or(Self::TransferError::DeliveryTagIsNone)?;
         let message_format = transfer.message_format;
+        let output = self
+            .output_handle
+            .as_ref()
+            .ok_or(ReceiverTransferError::IllegalState)?;
+        let attachment = output.id;
+        let link_output_handle = output.handle.clone().into();
         let identity = std::sync::Arc::new(());
 
         let encoded: Vec<u8> = payload.as_byte_iterator().copied().collect();
@@ -190,6 +196,7 @@ where
                 current.resumed = false;
                 current.info = Some(DeliveryInfo {
                     identity: identity.clone(),
+                    attachment,
                     delivery_id,
                     delivery_tag: delivery_tag.clone(),
                     rcv_settle_mode: mode.clone(),
@@ -204,6 +211,7 @@ where
             Err(source) => {
                 let info = DeliveryInfo {
                     identity: identity.clone(),
+                    attachment,
                     delivery_id,
                     delivery_tag,
                     rcv_settle_mode: mode,
@@ -213,14 +221,9 @@ where
             }
         };
 
-        let link_output_handle = self
-            .output_handle
-            .clone()
-            .ok_or(ReceiverTransferError::IllegalState)?
-            .into();
-
         let delivery = Delivery {
             identity,
+            attachment,
             link_output_handle,
             delivery_id,
             delivery_tag,
@@ -279,7 +282,7 @@ where
                         state: Some(state),
                         batchable,
                     };
-                    let frame = LinkFrame::Disposition(disposition);
+                    let frame = LinkFrame::Disposition(disposition, delivery_info.attachment);
                     writer
                         .send(frame)
                         .await // cancel safe
@@ -346,6 +349,7 @@ fn consecutive_chunk_indices(delivery_infos: &[DeliveryInfo]) -> Vec<usize> {
         .filter_map(|(i, infos)| {
             if is_consecutive(&infos[0].delivery_id, &infos[1].delivery_id)
                 && infos[0].rcv_settle_mode == infos[1].rcv_settle_mode
+                && infos[0].attachment == infos[1].attachment
             {
                 None
             } else {
@@ -436,7 +440,7 @@ impl<T> ReceiverLink<T> {
             state: Some(state),
             batchable,
         };
-        let frame = LinkFrame::Disposition(disposition);
+        let frame = LinkFrame::Disposition(disposition, consecutive_infos[0].attachment);
         writer
             .send(frame)
             .await // cancel safe

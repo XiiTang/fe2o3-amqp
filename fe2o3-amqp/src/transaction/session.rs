@@ -349,7 +349,7 @@ where
     fn on_incoming_disposition(
         &mut self,
         disposition: Disposition,
-    ) -> Result<Option<Vec<Disposition>>, Self::Error> {
+    ) -> Result<Option<crate::session::DispositionEchoes>, Self::Error> {
         match &disposition.state {
             Some(DeliveryState::TransactionalState(state)) => {
                 let txn_id = &state.txn_id;
@@ -426,7 +426,7 @@ where
         attachment: AttachmentId,
         transfer: Transfer,
         payload: Payload,
-        queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Option<SessionOutgoingItem>, Self::Error> {
         self.session
             .on_outgoing_transfer(input_handle, attachment, transfer, payload, queue_slot)
@@ -435,8 +435,10 @@ where
     fn on_outgoing_disposition(
         &mut self,
         disposition: Disposition,
+        attachment: Option<AttachmentId>,
     ) -> Result<SessionFrame, Self::Error> {
-        self.session.on_outgoing_disposition(disposition)
+        self.session
+            .on_outgoing_disposition(disposition, attachment)
     }
 
     fn on_outgoing_detach(

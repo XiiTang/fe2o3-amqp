@@ -17,7 +17,7 @@ use crate::{
     Session,
 };
 
-use super::{error::BeginError, SessionHandle, DEFAULT_WINDOW};
+use super::{error::BeginError, transfer_queue::Routes, SessionHandle, DEFAULT_WINDOW};
 
 pub(crate) const DEFAULT_SESSION_CONTROL_BUFFER_SIZE: usize = 128;
 pub(crate) const DEFAULT_SESSION_MUX_BUFFER_SIZE: usize = u16::MAX as usize;
@@ -59,6 +59,7 @@ pub struct Builder {
 
     pub(crate) unsettled_capacity_reporter: Option<super::CapacityReporter>,
     pub(crate) result_reporter: Option<super::ResultReporter>,
+    pub(crate) delivery_route_maximum: usize,
 
     /// Acceptor for incoming transaction control links
     #[cfg(not(target_arch = "wasm32"))]
@@ -79,6 +80,7 @@ impl Default for Builder {
             buffer_size: DEFAULT_SESSION_MUX_BUFFER_SIZE,
             unsettled_capacity_reporter: None,
             result_reporter: None,
+            delivery_route_maximum: Routes::DEFAULT,
 
             #[cfg(not(target_arch = "wasm32"))]
             #[cfg(all(feature = "transaction", feature = "acceptor"))]
@@ -105,37 +107,14 @@ cfg_transaction! {
                 connection_stop_reason: Arc<OnceLock<ConnectionStopReason>>,
                 max_frame_size: usize,
             ) -> TxnSession<Session> {
+                let routes = outgoing.routes();
                 let txn_manager = TransactionManager::new(outgoing, control_link_acceptor);
-                let session = Session {
-                    // control,
+                let session = self.into_session_with_routes(
                     outgoing_channel,
-                    session_stop_reason: Arc::new(OnceLock::new()),
-                    unsettled_capacity_reporter: self.unsettled_capacity_reporter,
-                    result_reporter: self.result_reporter,
-                    connection_stop_reason,
                     local_state,
-                    initial_outgoing_id: Constant::new(self.next_outgoing_id),
-                    next_outgoing_id: self.next_outgoing_id,
-                    incoming_window: self.incoming_window,
-                    outgoing_window: self.outgoing_window,
-                    handle_max: self.handle_max,
-                    incoming_channel: None,
-                    next_incoming_id: 0,
-                    need_flow_count: 0,
-                    receive_window: super::receive_window::ReceiveWindow::new(self.incoming_window),
-                    remote_incoming_window: 0,
-                    remote_incoming_window_exhausted_buffer: VecDeque::new(),
-                    remote_outgoing_window: 0,
-                    offered_capabilities: self.offered_capabilities,
-                    desired_capabilities: self.desired_capabilities,
-                    properties: self.properties,
-
-                    link_name_by_output_handle: Slab::new(),
-                    link_by_name: HashMap::new(),
-                    link_by_input_handle: HashMap::new(),
-                    close_pending: HashSet::new(),
-                    delivery_tag_by_id: HashMap::new(),
-                };
+                    connection_stop_reason,
+                    routes,
+                );
 
                 TxnSession {
                     control,
@@ -154,11 +133,35 @@ impl Builder {
         Self::default()
     }
 
+    /// Select the maximum live Session delivery routes, including first
+    /// Transfers reserved while waiting for the peer's window.
+    pub fn delivery_route_maximum(mut self, maximum: usize) -> Self {
+        self.delivery_route_maximum = maximum;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_session(
         self,
         outgoing_channel: OutgoingChannel,
         local_state: SessionState,
         connection_stop_reason: Arc<OnceLock<ConnectionStopReason>>,
+    ) -> Session {
+        let routes = Routes::new(self.delivery_route_maximum);
+        self.into_session_with_routes(
+            outgoing_channel,
+            local_state,
+            connection_stop_reason,
+            routes,
+        )
+    }
+
+    pub(crate) fn into_session_with_routes(
+        self,
+        outgoing_channel: OutgoingChannel,
+        local_state: SessionState,
+        connection_stop_reason: Arc<OnceLock<ConnectionStopReason>>,
+        routes: Routes,
     ) -> Session {
         Session {
             outgoing_channel,
@@ -188,6 +191,7 @@ impl Builder {
             link_by_input_handle: HashMap::new(),
             close_pending: HashSet::new(),
             delivery_tag_by_id: HashMap::new(),
+            delivery_routes: routes,
         }
     }
 
@@ -330,7 +334,7 @@ impl Builder {
             let (session_control_tx, session_control_rx) =
                 mpsc::channel::<SessionControl>(DEFAULT_SESSION_CONTROL_BUFFER_SIZE);
             let (incoming_tx, incoming_rx) = mpsc::channel(self.buffer_size);
-            let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(self.buffer_size);
+            let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(self.buffer_size, Routes::new(self.delivery_route_maximum));
 
             // create session in connection::Engine
             let outgoing_channel = match connection.allocate_session(incoming_tx).await {
@@ -349,10 +353,11 @@ impl Builder {
             #[cfg(not(all(feature = "transaction", feature = "acceptor")))]
             let (engine_handle, outcome, session_stop_reason, max_frame_size) = {
                 let max_frame_size = connection.max_frame_size();
-                let session = self.into_session(
+                let session = self.into_session_with_routes(
                     outgoing_channel,
                     local_state,
                     connection.connection_stop_reason.clone(),
+                    outgoing_tx.routes(),
                 );
                 let session_stop_reason = session.session_stop_reason().clone();
                 let (handle, outcome) = SessionEngine::begin_client_session(
@@ -398,10 +403,11 @@ impl Builder {
                     }
                     None => {
                         let max_frame_size = connection.max_frame_size();
-                        let session = this.into_session(
+                        let session = this.into_session_with_routes(
                             outgoing_channel,
                             local_state,
                             connection.connection_stop_reason.clone(),
+                    outgoing_tx.routes(),
                         );
                         let session_stop_reason = session.session_stop_reason().clone();
                         let (handle, outcome) = SessionEngine::begin_client_session(
@@ -455,7 +461,7 @@ impl Builder {
             let (session_control_tx, session_control_rx) =
                 mpsc::channel::<SessionControl>(DEFAULT_SESSION_CONTROL_BUFFER_SIZE);
             let (incoming_tx, incoming_rx) = mpsc::channel(self.buffer_size);
-            let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(self.buffer_size);
+            let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(self.buffer_size, Routes::new(self.delivery_route_maximum));
 
             // create session in connection::Engine
             let outgoing_channel = match connection.allocate_session(incoming_tx).await {
@@ -471,10 +477,11 @@ impl Builder {
 
             let (engine_handle, outcome, session_stop_reason, max_frame_size) = {
                 let max_frame_size = connection.max_frame_size();
-                let session = self.into_session(
+                let session = self.into_session_with_routes(
                     outgoing_channel,
                     local_state,
                     connection.connection_stop_reason.clone(),
+                    outgoing_tx.routes(),
                 );
                 let session_stop_reason = session.session_stop_reason().clone();
                 let (handle, outcome) = SessionEngine::begin_client_session(
@@ -525,7 +532,7 @@ impl Builder {
             let (session_control_tx, session_control_rx) =
                 mpsc::channel::<SessionControl>(DEFAULT_SESSION_CONTROL_BUFFER_SIZE);
             let (incoming_tx, incoming_rx) = mpsc::channel(self.buffer_size);
-            let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(self.buffer_size);
+            let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(self.buffer_size, Routes::new(self.delivery_route_maximum));
 
             // create session in connection::Engine
             let outgoing_channel = match connection.allocate_session(incoming_tx).await {
@@ -541,10 +548,11 @@ impl Builder {
 
             let (engine_handle, outcome, session_stop_reason, max_frame_size) = {
                 let max_frame_size = connection.max_frame_size();
-                let session = self.into_session(
+                let session = self.into_session_with_routes(
                     outgoing_channel,
                     local_state,
                     connection.connection_stop_reason.clone(),
+                    outgoing_tx.routes(),
                 );
                 let session_stop_reason = session.session_stop_reason().clone();
                 let (handle, outcome) = SessionEngine::begin_client_session(

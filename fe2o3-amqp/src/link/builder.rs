@@ -58,6 +58,8 @@ pub struct WithoutSource;
 #[derive(Debug)]
 pub struct WithSource;
 
+type PopulationPermit = Arc<parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
 /// Builder for a Link
 #[derive(Debug, Clone)]
 pub struct Builder<Role, T, NameState, SS, TS> {
@@ -85,6 +87,7 @@ pub struct Builder<Role, T, NameState, SS, TS> {
     pub max_message_size: Option<Ulong>,
     /// Optional configured unsettled retention bounds, kept across recovery.
     pub unsettled_limits: Option<super::UnsettledLimits>,
+    population: Option<PopulationPermit>,
 
     /// The extension capabilities the sender supports
     pub offered_capabilities: Option<Vec<Symbol>>,
@@ -142,6 +145,7 @@ impl<Role, T> Default for Builder<Role, T, WithoutName, WithoutSource, WithoutTa
             initial_delivery_count: Default::default(),
             max_message_size: Default::default(),
             unsettled_limits: None,
+            population: None,
             offered_capabilities: Default::default(),
             desired_capabilities: Default::default(),
             properties: Default::default(),
@@ -203,6 +207,20 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
         self
     }
 
+    /// Move an admitted population slot into the newly created unsettled Store.
+    /// A cloned builder shares the opportunity to take the slot once.
+    pub fn store_population_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        self.population = Some(Arc::new(parking_lot::Mutex::new(Some(permit))));
+        self
+    }
+
+    fn take_population_permit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+        self.population
+            .as_ref()
+            .map(|permit| permit.lock().take().ok_or(()))
+            .transpose()
+    }
+
     /// The name of the link
     pub fn name(self, name: impl Into<String>) -> Builder<Role, T, WithName, SS, TS> {
         Builder {
@@ -214,6 +232,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
             unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -243,6 +262,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
             unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -272,6 +292,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
             unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -313,6 +334,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
             unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             properties: self.properties,
@@ -345,6 +367,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
             unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -378,6 +401,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
                 initial_delivery_count: self.initial_delivery_count,
                 max_message_size: self.max_message_size,
             unsettled_limits: self.unsettled_limits,
+            population: self.population,
                 offered_capabilities: self.offered_capabilities,
                 desired_capabilities: self.desired_capabilities,
                 buffer_size: self.buffer_size,
@@ -589,9 +613,11 @@ where
         let (incoming_tx, mut incoming_rx) = mpsc::channel::<LinkIncomingItem>(capacity);
         let outgoing = session.outgoing.clone();
         let (producer, consumer) = self.create_flow_state_containers();
-        let unsettled = Arc::new(crate::link::unsettled_store::Store::new(
+        let unsettled = Arc::new(crate::link::unsettled_store::Store::with_population(
             None,
             self.unsettled_limits,
+            self.take_population_permit()
+                .map_err(|()| SenderAttachError::IllegalState)?,
         )?);
 
         let link_relay = LinkRelay::new_sender(incoming_tx, producer, unsettled.clone());
@@ -714,9 +740,11 @@ where
         let (incoming_tx, mut incoming_rx) = mpsc::channel::<LinkIncomingItem>(capacity);
         let outgoing = session.outgoing.clone();
         let (relay_flow_state, flow_state) = self.create_flow_state_containers();
-        let unsettled = Arc::new(crate::link::unsettled_store::Store::new(
+        let unsettled = Arc::new(crate::link::unsettled_store::Store::with_population(
             None,
             self.unsettled_limits,
+            self.take_population_permit()
+                .map_err(|()| ReceiverAttachError::IllegalState)?,
         )?);
         let auto_accept = self.auto_accept;
 

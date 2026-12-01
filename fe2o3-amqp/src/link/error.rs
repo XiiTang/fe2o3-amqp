@@ -36,6 +36,11 @@ pub enum SessionStopReason {
     Stopped,
     /// Retained state could not represent an admitted delivery/update.
     UnsettledCapacityExceeded(super::UnsettledCapacityExceeded),
+    /// The Session could not admit an incoming delivery route.
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
     /// The session ended cleanly (locally)
     Ended,
     /// We ended the session with this error
@@ -635,6 +640,20 @@ pub enum LinkStateError {
     /// The configured unsettled retention bound ended this native owner.
     #[error(transparent)]
     UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
+    /// This Session has used all of its delivery correlation slots.
+    #[error("Session delivery route limit of {maximum} reached")]
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
+    /// The transfer performative cannot fit within the selected frame limit.
+    #[error("Transfer requires a frame of at least {observed} bytes (maximum {maximum})")]
+    FrameSizeExceeded {
+        /// The effective outbound maximum, including the frame header.
+        maximum: usize,
+        /// The minimum frame size required to make progress.
+        observed: usize,
+    },
     /// ILlegal link state
     #[error("Illegal local state")]
     IllegalState,
@@ -688,6 +707,9 @@ impl LinkStateError {
         match self {
             Self::RemoteDetached | Self::RemoteDetachedWithError(_) => ErrorRecovery::ReattachLink,
             Self::SessionStopped(reason) => session_stop_recovery(reason),
+            Self::FrameSizeExceeded { .. } | Self::DeliveryRouteLimit { .. } => {
+                ErrorRecovery::UseLink
+            }
             Self::UnsettledCapacityExceeded(_)
             | Self::RemoteClosed
             | Self::RemoteClosedWithError(_)
@@ -963,6 +985,15 @@ pub enum SenderResumeErrorKind {
     #[error(transparent)]
     SendError(#[from] SendError),
 
+    /// A resumed delivery was refused before its first Transfer, after Attach.
+    #[error("{refusal}")]
+    SendRefused {
+        /// The original delivery's pre-dispatch failure.
+        refusal: SendError,
+        /// The result of trying the required nonclosing Detach, if it failed.
+        detach: Option<DetachError>,
+    },
+
     /// Detach/suspend error
     #[error(transparent)]
     DetachError(#[from] DetachError),
@@ -1039,6 +1070,11 @@ impl std::error::Error for ReceiverResumeError {}
 /// Error with link relay
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LinkRelayError {
+    #[error("Session delivery route limit of {maximum} reached")]
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
     /// The configured unsettled retention bound ended this native owner.
     #[error(transparent)]
     UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
@@ -1056,7 +1092,8 @@ pub(crate) enum LinkRelayError {
 impl From<LinkRelayError> for definitions::Error {
     fn from(error: LinkRelayError) -> Self {
         match error {
-            LinkRelayError::UnsettledCapacityExceeded(_) => {
+            LinkRelayError::DeliveryRouteLimit { .. }
+            | LinkRelayError::UnsettledCapacityExceeded(_) => {
                 definitions::Error::new(AmqpError::ResourceLimitExceeded, None, None)
             }
             LinkRelayError::InvalidTransfer => {
@@ -1113,6 +1150,7 @@ mod tests {
 
     fn message_decode_error() -> MessageDecodeError {
         let info = DeliveryInfo {
+            attachment: crate::endpoint::AttachmentId::allocate(),
             identity: std::sync::Arc::new(()),
             delivery_id: 0,
             delivery_tag: DeliveryTag::from(vec![0x01]),

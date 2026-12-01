@@ -251,8 +251,10 @@ impl SessionAcceptor {
         let local_state = SessionState::Unmapped;
         let (session_control_tx, session_control_rx) =
             mpsc::channel::<SessionControl>(DEFAULT_SESSION_CONTROL_BUFFER_SIZE);
-        let (outgoing_tx, outgoing_rx) =
-            crate::session::transfer_queue::channel(self.0.buffer_size);
+        let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(
+            self.0.buffer_size,
+            crate::session::transfer_queue::Routes::new(self.0.delivery_route_maximum),
+        );
         let (link_listener_tx, link_listener_rx) = mpsc::channel(self.0.buffer_size);
 
         // If the connection engine pre-allocated the session relay (to handle
@@ -297,10 +299,11 @@ impl SessionAcceptor {
         // publishes the reason on the session at exit, and the handle (and the
         // links attached through it) read the same cell via a clone.
         let max_frame_size = connection.max_frame_size();
-        let mut session = self.0.clone().into_session(
+        let mut session = self.0.clone().into_session_with_routes(
             outgoing_channel,
             local_state,
             connection.connection_stop_reason.clone(),
+            outgoing_tx.routes(),
         );
         let session_stop_reason = session.session_stop_reason().clone();
         session.on_incoming_begin(
@@ -578,7 +581,7 @@ impl endpoint::Session for ListenerSession {
     fn on_incoming_disposition(
         &mut self,
         disposition: Disposition,
-    ) -> Result<Option<Vec<Disposition>>, Self::Error> {
+    ) -> Result<Option<crate::session::DispositionEchoes>, Self::Error> {
         self.session.on_incoming_disposition(disposition)
     }
 
@@ -640,7 +643,7 @@ impl endpoint::Session for ListenerSession {
         attachment: AttachmentId,
         transfer: Transfer,
         payload: Payload,
-        queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Option<SessionOutgoingItem>, Self::Error> {
         self.session
             .on_outgoing_transfer(input_handle, attachment, transfer, payload, queue_slot)
@@ -649,8 +652,10 @@ impl endpoint::Session for ListenerSession {
     fn on_outgoing_disposition(
         &mut self,
         disposition: Disposition,
+        attachment: Option<AttachmentId>,
     ) -> Result<SessionFrame, Self::Error> {
-        self.session.on_outgoing_disposition(disposition)
+        self.session
+            .on_outgoing_disposition(disposition, attachment)
     }
 
     fn on_outgoing_detach(

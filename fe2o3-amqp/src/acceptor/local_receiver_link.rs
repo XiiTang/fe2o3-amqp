@@ -176,6 +176,7 @@ where
             receiver_settle_mode: rcv_settle_mode.clone(),
             more: false,
             current_tag: None,
+            current_delivery_id: None,
         };
 
         // Allocate link in session

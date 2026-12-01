@@ -26,9 +26,9 @@ pub(crate) enum LinkFrame {
         performative: Transfer,
         payload: Payload,
         window_slot: Option<crate::session::receive_window::Slot>,
-        queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     },
-    Disposition(Disposition),
+    Disposition(Disposition, AttachmentId),
     Detach(Detach, AttachmentId),
 
     #[cfg(feature = "transaction")]
@@ -55,7 +55,11 @@ impl std::fmt::Debug for LinkFrame {
                 .field("performative", performative)
                 .field("payload.len", &payload.len())
                 .finish(),
-            Self::Disposition(arg0) => f.debug_tuple("Disposition").field(arg0).finish(),
+            Self::Disposition(arg0, arg1) => f
+                .debug_tuple("Disposition")
+                .field(arg0)
+                .field(arg1)
+                .finish(),
             Self::Detach(arg0, arg1) => f.debug_tuple("Detach").field(arg0).field(arg1).finish(),
             #[cfg(feature = "transaction")]
             Self::Acquisition(arg0) => f.debug_tuple("Acquisition").field(arg0).finish(),

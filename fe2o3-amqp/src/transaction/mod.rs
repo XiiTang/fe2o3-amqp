@@ -281,6 +281,31 @@ pub trait TransactionPosting: TransactionBase {
         async move { post_inner(self.txn_id(), sender, sendable, true).await }
     }
 
+    /// Post an already encoded AMQP message, retaining the provided backing
+    /// through the native queue and unsettled Store.
+    fn post_encoded_batchable(
+        &self,
+        sender: &mut Sender,
+        payload: bytes::Bytes,
+        message_format: fe2o3_amqp_types::definitions::MessageFormat,
+        settled: Option<bool>,
+    ) -> impl Future<Output = Result<DeliveryFut<Result<Outcome, PostError>>, PostError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let state = posting_state(self.txn_id());
+            let settlement = sender
+                .inner
+                .send_payload::<PostError>(payload, message_format, settled, Some(state), true)
+                .await?;
+            Ok(DeliveryFut::new(
+                settlement,
+                sender.inner.link.session_stop_reason.clone(),
+            ))
+        }
+    }
+
     /// Post a transactional work
     fn post<T: SerializableBody + Send>(
         &self,
@@ -306,6 +331,13 @@ pub trait TransactionPosting: TransactionBase {
     }
 }
 
+fn posting_state(txn_id: &TransactionId) -> DeliveryState {
+    DeliveryState::TransactionalState(TransactionalState {
+        txn_id: txn_id.clone(),
+        outcome: None,
+    })
+}
+
 /// Send a transactional posting with the given `batchable` flag.
 ///
 /// If the transaction controller wishes to associate an outgoing transfer with a transaction, it
@@ -322,11 +354,7 @@ async fn post_inner<T>(
 where
     T: SerializableBody + Send,
 {
-    let state = TransactionalState {
-        txn_id: txn_id.clone(),
-        outcome: None,
-    };
-    let state = DeliveryState::TransactionalState(state);
+    let state = posting_state(txn_id);
     let settlement = sender
         .inner
         .send_with_state::<T, PostError>(sendable, Some(state), batchable)
@@ -354,11 +382,7 @@ async fn post_ref_inner<T>(
 where
     T: SerializableBody + Sync,
 {
-    let state = TransactionalState {
-        txn_id: txn_id.clone(),
-        outcome: None,
-    };
-    let state = DeliveryState::TransactionalState(state);
+    let state = posting_state(txn_id);
     let settlement = sender
         .inner
         .send_ref_with_state::<T, PostError>(sendable, Some(state), batchable)

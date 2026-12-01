@@ -270,7 +270,12 @@ mod tests {
     ) -> ListenerSessionHandle {
         let (_, link_listener) = mpsc::channel::<Attach>(16);
         let (control, _) = mpsc::channel::<SessionControl>(16);
-        let (outgoing, _) = crate::session::transfer_queue::channel(16);
+        let (outgoing, _) = crate::session::transfer_queue::channel(
+            16,
+            crate::session::transfer_queue::Routes::new(
+                crate::session::transfer_queue::Routes::DEFAULT,
+            ),
+        );
         let (outcome_tx, outcome) = crate::util::engine_outcome::EngineOutcome::<Error>::channel();
         drop(outcome_tx);
         let stop_reason_cell = Arc::new(OnceLock::new());

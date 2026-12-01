@@ -77,6 +77,7 @@ pub(crate) struct Store<T> {
     revision: watch::Sender<u64>,
     size: fn(&T) -> Option<usize>,
     fail: fn(T, LinkStateError),
+    _population: Option<tokio::sync::OwnedSemaphorePermit>,
     #[cfg(test)]
     before_receiver_write: BeforeReceiverWrite,
     #[cfg(any(test, feature = "test-util"))]
@@ -108,6 +109,17 @@ impl<T> Store<T> {
     where
         T: Retained,
     {
+        Self::with_population(value, limits, None)
+    }
+
+    pub(crate) fn with_population(
+        value: Option<UnsettledMap<T>>,
+        limits: Option<UnsettledLimits>,
+        population: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Self, UnsettledCapacityExceeded>
+    where
+        T: Retained,
+    {
         let store = Self {
             entries: RwLock::new(Entries {
                 map: value,
@@ -122,6 +134,7 @@ impl<T> Store<T> {
             test_hooks: Default::default(),
             size: T::bytes,
             fail: T::fail,
+            _population: population,
         };
         {
             let mut write = store.write();

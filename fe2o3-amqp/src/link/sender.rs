@@ -536,6 +536,24 @@ impl Sender {
             })
     }
 
+    /// Send an already encoded AMQP message, retaining the provided backing
+    /// through the native queue and unsettled Store.
+    pub async fn send_encoded_batchable(
+        &mut self,
+        payload: bytes::Bytes,
+        message_format: MessageFormat,
+        settled: Option<bool>,
+    ) -> Result<DeliveryFut<Result<Outcome, SendError>>, SendError> {
+        let settlement = self
+            .inner
+            .send_payload::<SendError>(payload, message_format, settled, None, true)
+            .await?;
+        Ok(DeliveryFut::new(
+            settlement,
+            self.inner.link.session_stop_reason.clone(),
+        ))
+    }
+
     /// Like [`send_batchable()`](#method.send_batchable) but this only takes a reference.
     ///
     /// This is useful when the message is large and you want to avoid cloning it because the
@@ -1221,9 +1239,22 @@ impl DetachedSender {
             _ = interrupt => Err(SenderResumeErrorKind::Interrupted),
             result = self.inner.resume_incoming_attach(None, false) => result,
         };
-        if matches!(&result, Err(SenderResumeErrorKind::Interrupted)) {
-            try_as_sender!(self, self.inner.detach_with_error(None).await);
-        }
+        let result = match result {
+            Err(SenderResumeErrorKind::Interrupted) => {
+                try_as_sender!(self, self.inner.detach_with_error(None).await);
+                Err(SenderResumeErrorKind::Interrupted)
+            }
+            Err(SenderResumeErrorKind::SendError(
+                refusal @ SendError::LinkStateError(
+                    LinkStateError::DeliveryRouteLimit { .. }
+                    | LinkStateError::FrameSizeExceeded { .. },
+                ),
+            )) => {
+                let detach = self.inner.detach_with_error(None).await.err();
+                Err(SenderResumeErrorKind::SendRefused { refusal, detach })
+            }
+            other => other,
+        };
         match result {
             Ok(()) => Ok(Sender { inner: *self.inner }),
             Err(kind) => Err(SenderResumeError {

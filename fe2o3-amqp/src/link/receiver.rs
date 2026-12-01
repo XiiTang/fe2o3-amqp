@@ -480,7 +480,7 @@ impl Receiver {
                         LinkStateError::IllegalState.into(),
                     ))
                 }
-                LinkFrame::Flow(..) | LinkFrame::Disposition(_) => {
+                LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                     unreachable!("handled by LinkRelay")
                 }
                 #[cfg(feature = "transaction")]
@@ -565,7 +565,7 @@ impl Receiver {
                     }
                 }
                 LinkFrame::Attach(_) => return Err(LinkStateError::IllegalState.into()),
-                LinkFrame::Flow(..) | LinkFrame::Disposition(_) => {
+                LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                     unreachable!("handled by LinkRelay")
                 }
                 #[cfg(feature = "transaction")]
@@ -1255,7 +1255,10 @@ impl ReceiverDisposer {
                         batchable: false,
                     };
                     self.outgoing
-                        .send(LinkFrame::Disposition(disposition))
+                        .send(LinkFrame::Disposition(
+                            disposition,
+                            delivery_info.attachment,
+                        ))
                         .await
                         .map_err(|_| match self.session_stop_reason.get() {
                             Some(reason) => DispositionError::SessionStopped(reason.clone()),
@@ -1574,6 +1577,7 @@ where
             // will be added to sessions map
             more: false,
             current_tag: None,
+            current_delivery_id: None,
         }
     }
 
@@ -1705,7 +1709,9 @@ where
                 Err(error.into())
             }
             LinkFrame::Attach(_) => Err(RecvError::from(LinkStateError::IllegalState).into()),
-            LinkFrame::Flow(..) | LinkFrame::Disposition(_) => unreachable!("handled by LinkRelay"),
+            LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
+                unreachable!("handled by LinkRelay")
+            }
             #[cfg(feature = "transaction")]
             LinkFrame::Acquisition(_) => {
                 let cause = RecvError::TransactionalAcquisitionIsNotImeplemented;
@@ -2205,6 +2211,12 @@ where
             if continuation.is_none() {
                 if let Some(tag) = &transfer.delivery_tag {
                     let delivery_id = transfer.delivery_id.ok_or(RecvError::DeliveryIdIsNone)?;
+                    let attachment = self
+                        .link
+                        .output_handle_mut()
+                        .as_ref()
+                        .ok_or_else(|| RecvError::from(LinkStateError::IllegalState))?
+                        .id;
                     info = self
                         .link
                         .unsettled()
@@ -2212,6 +2224,7 @@ where
                             entry.resumed = true;
                             entry.info = Some(DeliveryInfo {
                                 identity: std::sync::Arc::new(()),
+                                attachment,
                                 delivery_id,
                                 delivery_tag: tag.clone(),
                                 rcv_settle_mode: transfer.rcv_settle_mode.clone(),
@@ -3058,9 +3071,7 @@ mod tests {
             )
             .with_output_handle(OutputAttachment::for_tests(0)),
         );
-        session
-            .delivery_tag_by_id
-            .insert((Role::Sender, 1), (InputHandle(0), tag.clone()));
+        session.seed_route(Role::Sender, 1, InputHandle(0), tag.clone());
         let session = Arc::new(std::sync::Mutex::new(session));
         let owner = Arc::downgrade(&session);
         inner.link.unsettled.before_write_once(move || {
@@ -3157,7 +3168,7 @@ mod tests {
                 .dispose(info.clone(), None, state.clone())
                 .await
                 .unwrap();
-            let LinkFrame::Disposition(disposition) = outgoing.recv().await.unwrap() else {
+            let LinkFrame::Disposition(disposition, _) = outgoing.recv().await.unwrap() else {
                 panic!("session disposition")
             };
             assert_eq!(disposition.first, 42);
@@ -4141,6 +4152,7 @@ mod tests {
     fn make_delivery_info(id: u32, tag: Vec<u8>) -> DeliveryInfo {
         DeliveryInfo {
             identity: std::sync::Arc::new(()),
+            attachment: crate::endpoint::AttachmentId::allocate(),
             delivery_id: id,
             delivery_tag: DeliveryTag::from(tag),
             rcv_settle_mode: None,
@@ -4514,7 +4526,7 @@ mod tests {
 
         let frame = rx.try_recv().expect("should receive a frame");
         match frame {
-            LinkFrame::Disposition(d) => {
+            LinkFrame::Disposition(d, _) => {
                 assert_eq!(d.role, Role::Receiver);
                 assert_eq!(d.first, 1);
                 assert!(d.settled);
@@ -4538,7 +4550,7 @@ mod tests {
 
         let frame = rx.try_recv().expect("should receive a frame");
         match frame {
-            LinkFrame::Disposition(d) => {
+            LinkFrame::Disposition(d, _) => {
                 assert_eq!(d.first, 2);
                 assert!(d.settled);
                 assert!(matches!(d.state, Some(DeliveryState::Released(_))));
@@ -4614,7 +4626,7 @@ mod tests {
         let mut flows = 0;
         while let Ok(frame) = rx.try_recv() {
             match frame {
-                LinkFrame::Disposition(_) => dispositions += 1,
+                LinkFrame::Disposition(..) => dispositions += 1,
                 LinkFrame::Flow(f, _) => {
                     flows += 1;
                     assert_eq!(f.link_credit, Some(max_credit));
@@ -4683,7 +4695,7 @@ mod tests {
             .unwrap()
             .contains_key(&fresh.delivery_tag));
         disposer.accept(fresh).await.unwrap();
-        assert!(matches!(rx.try_recv().unwrap(), LinkFrame::Disposition(_)));
+        assert!(matches!(rx.try_recv().unwrap(), LinkFrame::Disposition(..)));
     }
 
     #[tokio::test]

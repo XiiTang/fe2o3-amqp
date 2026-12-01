@@ -580,6 +580,7 @@ pub(crate) enum LinkRelay<O> {
         receiver_settle_mode: ReceiverSettleMode,
         more: bool,
         current_tag: Option<DeliveryTag>,
+        current_delivery_id: Option<DeliveryNumber>,
     },
 }
 
@@ -612,6 +613,7 @@ impl LinkRelay<()> {
             receiver_settle_mode,
             more: false,
             current_tag: None,
+            current_delivery_id: None,
         }
     }
 
@@ -640,6 +642,7 @@ impl LinkRelay<()> {
                 receiver_settle_mode,
                 more,
                 current_tag,
+                current_delivery_id,
                 ..
             } => LinkRelay::Receiver {
                 tx,
@@ -649,12 +652,30 @@ impl LinkRelay<()> {
                 receiver_settle_mode,
                 more,
                 current_tag,
+                current_delivery_id,
             },
         }
     }
 }
 
+pub(crate) enum RouteChange {
+    Add(
+        DeliveryNumber,
+        DeliveryTag,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+    Retire(DeliveryNumber, DeliveryTag),
+}
+
 impl LinkRelay<OutputAttachment> {
+    pub(crate) fn attachment_id(&self) -> crate::endpoint::AttachmentId {
+        match self {
+            Self::Sender { output_handle, .. } | Self::Receiver { output_handle, .. } => {
+                output_handle.id
+            }
+        }
+    }
+
     pub(crate) async fn send(&mut self, frame: LinkFrame) -> Result<(), LinkRelayError> {
         match self {
             LinkRelay::Sender { tx, .. } => tx.send(frame).await,
@@ -754,12 +775,38 @@ impl LinkRelay<OutputAttachment> {
     /// LinkRelay operates in session's event loop
     ///
     /// The session needs a map of delivery_id and delivery_tag
-    pub(crate) async fn on_incoming_transfer(
+    #[cfg(test)]
+    async fn on_incoming_transfer(
         &mut self,
         transfer: Transfer,
         payload: Payload,
         window_slot: Option<crate::session::receive_window::Slot>,
     ) -> Result<Option<(DeliveryNumber, DeliveryTag)>, LinkRelayError> {
+        let routes = crate::session::transfer_queue::Routes::new(1);
+        self.accept_transfer(transfer, payload, window_slot, |_, _| {
+            routes
+                .admit()
+                .map(Some)
+                .map_err(|maximum| LinkRelayError::DeliveryRouteLimit { maximum })
+        })
+        .await
+        .map(|change| match change {
+            Some(RouteChange::Add(id, tag, _)) => Some((id, tag)),
+            _ => None,
+        })
+    }
+
+    pub(crate) async fn accept_transfer(
+        &mut self,
+        transfer: Transfer,
+        payload: Payload,
+        window_slot: Option<crate::session::receive_window::Slot>,
+        admit_route: impl FnOnce(
+                DeliveryNumber,
+                &DeliveryTag,
+            ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, LinkRelayError>
+            + Send,
+    ) -> Result<Option<RouteChange>, LinkRelayError> {
         match self {
             LinkRelay::Sender { .. } => Err(LinkRelayError::TransferFrameToSender),
             LinkRelay::Receiver {
@@ -768,6 +815,7 @@ impl LinkRelay<OutputAttachment> {
                 unsettled,
                 more,
                 current_tag,
+                current_delivery_id,
                 ..
             } => {
                 let first = !*more;
@@ -784,48 +832,53 @@ impl LinkRelay<OutputAttachment> {
                 }) {
                     return Err(LinkRelayError::InvalidTransfer);
                 }
-                let settled = transfer.settled.unwrap_or(false);
-                let delivery_id = transfer.delivery_id;
+                if !first
+                    && transfer
+                        .delivery_id
+                        .is_some_and(|id| Some(id) != *current_delivery_id)
+                {
+                    return Err(LinkRelayError::InvalidTransfer);
+                }
+                let settled = transfer.settled.unwrap_or(false) || transfer.aborted;
+                let delivery_id = transfer.delivery_id.or(*current_delivery_id);
                 let tag = transfer
                     .delivery_tag
                     .clone()
                     .or_else(|| current_tag.clone());
-                // Publish initial unsettled identity before handing bytes to the
-                // receiver. A following disposition can otherwise race decoding.
-                let known = if let Some(tag) = &tag {
+                let mut change = None;
+                if let Some(tag) = &tag {
                     unsettled.check()?;
-                    if settled || transfer.aborted {
+                    if settled {
                         unsettled.remove(tag);
-                        false
-                    } else {
-                        if first
-                            && !transfer.resume
-                            && transfer.delivery_id.is_some()
-                            && transfer.message_format.is_some()
-                            && tag.len() <= 32
-                        {
-                            if unsettled
-                                .read()
-                                .as_ref()
-                                .is_some_and(|map| map.contains_key(tag))
-                            {
-                                return Err(LinkRelayError::InvalidTransfer);
-                            }
-                            unsettled.insert(
-                                tag.clone(),
-                                receiver_delivery::ReceiverDelivery::new(transfer.state.clone()),
-                            )?;
-                        }
-                        unsettled
+                        change = delivery_id.map(|id| RouteChange::Retire(id, tag.clone()));
+                    } else if first {
+                        let known = unsettled
                             .read()
                             .as_ref()
-                            .is_some_and(|map| map.contains_key(tag))
+                            .is_some_and(|map| map.contains_key(tag));
+                        if known && !transfer.resume {
+                            return Err(LinkRelayError::InvalidTransfer);
+                        }
+                        // A known resumption and an ordinary new delivery both
+                        // need correlation before the relay can accept them.
+                        if known || !transfer.resume {
+                            let id = delivery_id.expect("validated first Transfer");
+                            change = admit_route(id, tag)?
+                                .map(|permit| RouteChange::Add(id, tag.clone(), permit));
+                            if !known {
+                                unsettled.insert(
+                                    tag.clone(),
+                                    receiver_delivery::ReceiverDelivery::new(
+                                        transfer.state.clone(),
+                                    ),
+                                )?;
+                            }
+                        }
                     }
-                } else {
-                    false
-                };
+                }
                 *more = transfer.more && !transfer.aborted;
-                *current_tag = if *more { tag.clone() } else { None };
+                *current_delivery_id = if *more { delivery_id } else { None };
+                *current_tag = if *more { tag } else { None };
                 unsettled
                     .until_terminated(tx.send(LinkFrame::Transfer {
                         input_handle: InputHandle::from(transfer.handle.clone()),
@@ -837,10 +890,7 @@ impl LinkRelay<OutputAttachment> {
                     }))
                     .await?
                     .map_err(|_| LinkRelayError::UnattachedHandle)?;
-                if first && known {
-                    return Ok(delivery_id.zip(tag));
-                }
-                Ok(None)
+                Ok(change)
             }
         }
     }
@@ -1394,7 +1444,12 @@ mod detach_admission_tests {
                         .set(SessionStopReason::RemoteEnded)
                         .unwrap();
                 }
-                let (writer, receiver) = crate::session::transfer_queue::channel(1);
+                let (writer, receiver) = crate::session::transfer_queue::channel(
+                    1,
+                    crate::session::transfer_queue::Routes::new(
+                        crate::session::transfer_queue::Routes::DEFAULT,
+                    ),
+                );
                 drop(receiver);
                 let error = link.send_detach(&writer, closed, None).await.unwrap_err();
                 if stopped {
@@ -1420,7 +1475,12 @@ mod detach_admission_tests {
     async fn accepted_detach_commits_one_frame_and_one_state_transition() {
         for closed in [false, true] {
             let mut link = attached_link();
-            let (writer, mut receiver) = crate::session::transfer_queue::channel(2);
+            let (writer, mut receiver) = crate::session::transfer_queue::channel(
+                2,
+                crate::session::transfer_queue::Routes::new(
+                    crate::session::transfer_queue::Routes::DEFAULT,
+                ),
+            );
             link.send_detach(&writer, closed, None).await.unwrap();
             if closed {
                 assert!(matches!(link.local_state, LinkState::CloseSent));

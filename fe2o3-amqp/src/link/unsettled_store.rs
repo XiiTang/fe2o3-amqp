@@ -319,7 +319,7 @@ impl Store<ReceiverDelivery> {
             .entries()
             .map
             .as_ref()
-            .and_then(|map| map.get(&info.delivery_tag))
+            .and_then(|map| map.get(info.delivery_tag()))
         else {
             return Ok(None);
         };
@@ -331,11 +331,11 @@ impl Store<ReceiverDelivery> {
             return Err(IllegalLinkStateError::IllegalState);
         }
         if settled {
-            return Ok(write.remove(&info.delivery_tag));
+            return Ok(write.remove(info.delivery_tag()));
         }
         let mut value = value.clone();
         value.local_state(state.clone());
-        write.insert(info.delivery_tag.clone(), value.clone())?;
+        write.insert(info.delivery_tag().clone(), value.clone())?;
         Ok(Some(value))
     }
     pub fn dispose_many(
@@ -352,7 +352,7 @@ impl Store<ReceiverDelivery> {
             .as_ref()
             .ok_or(IllegalLinkStateError::IllegalState)?;
         if infos.iter().any(|info| {
-            !map.get(&info.delivery_tag)
+            !map.get(info.delivery_tag())
                 .and_then(|value| value.info.as_ref())
                 .is_some_and(|current| current.same_delivery(info))
         }) {
@@ -361,18 +361,18 @@ impl Store<ReceiverDelivery> {
         // Validate all identities before any mutation under this same lock.
         for info in infos {
             if settled {
-                write.remove(&info.delivery_tag);
+                write.remove(info.delivery_tag());
             } else {
                 let mut value = write
                     .entries()
                     .map
                     .as_ref()
                     .unwrap()
-                    .get(&info.delivery_tag)
+                    .get(info.delivery_tag())
                     .unwrap()
                     .clone();
                 value.local_state(state.clone());
-                write.insert(info.delivery_tag.clone(), value)?;
+                write.insert(info.delivery_tag().clone(), value)?;
             }
         }
         Ok(())

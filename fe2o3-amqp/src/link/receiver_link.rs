@@ -146,6 +146,7 @@ where
         let attachment = output.id;
         let link_output_handle = output.handle.clone().into();
         let identity = std::sync::Arc::new(());
+        let delivery_tag = std::sync::Arc::new(delivery_tag);
 
         let encoded: Vec<u8> = payload.as_byte_iterator().copied().collect();
         let admission = fe2o3_amqp_types::messaging::message::admission::validate(&encoded);
@@ -318,7 +319,7 @@ where
                         reader
                             .as_ref()
                             .map(|m| {
-                                m.get(&info.delivery_tag)
+                                m.get(info.delivery_tag())
                                     .and_then(|entry| entry.info.as_ref())
                                     .is_some_and(|current| current.same_delivery(info))
                             })

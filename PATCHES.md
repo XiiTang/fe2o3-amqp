@@ -1610,7 +1610,9 @@ returns both the original send refusal and any cleanup failure, preserving the
 response that refused the delivery.
 
 The Store can own a population permit supplied at original Attach. Relay,
-settlement and detached endpoint custody share that Store. The sender and
+settlement and detached endpoint custody share that Store. Delivery receipts
+share the native decoded tag across settlement views and the receive adapter,
+so copying a receipt does not allocate a second tag buffer. The sender and
 transaction posting entry points also accept previously encoded Bytes through
 existing negotiated message-size, dispatch and settlement checks. The Transfer
 splitter checks both performatives before dispatch and advances one frame at a

@@ -1153,7 +1153,7 @@ mod tests {
             attachment: crate::endpoint::AttachmentId::allocate(),
             identity: std::sync::Arc::new(()),
             delivery_id: 0,
-            delivery_tag: DeliveryTag::from(vec![0x01]),
+            delivery_tag: std::sync::Arc::new(DeliveryTag::from(vec![0x01])),
             rcv_settle_mode: None,
             _sealed: Sealed {},
         };

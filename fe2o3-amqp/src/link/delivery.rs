@@ -32,7 +32,7 @@ pub struct DeliveryInfo {
     pub(crate) delivery_id: DeliveryNumber,
 
     /// Delivery Tag carried by the transfer frame
-    pub(crate) delivery_tag: DeliveryTag,
+    pub(crate) delivery_tag: std::sync::Arc<DeliveryTag>,
 
     /// Receiver settle mode that is carried by the transfer frame
     pub(crate) rcv_settle_mode: Option<ReceiverSettleMode>,
@@ -107,7 +107,7 @@ pub struct Delivery<T> {
     /// Verify whether this message is bound to a link
     pub(crate) link_output_handle: Handle,
     pub(crate) delivery_id: DeliveryNumber,
-    pub(crate) delivery_tag: DeliveryTag,
+    pub(crate) delivery_tag: std::sync::Arc<DeliveryTag>,
 
     pub(crate) message_format: Option<MessageFormat>,
     pub(crate) rcv_settle_mode: Option<ReceiverSettleMode>,

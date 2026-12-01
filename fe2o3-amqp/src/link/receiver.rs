@@ -2226,7 +2226,7 @@ where
                                 identity: std::sync::Arc::new(()),
                                 attachment,
                                 delivery_id,
-                                delivery_tag: tag.clone(),
+                                delivery_tag: Arc::new(tag.clone()),
                                 rcv_settle_mode: transfer.rcv_settle_mode.clone(),
                                 _sealed: crate::util::Sealed {},
                             });
@@ -4683,7 +4683,7 @@ mod tests {
         let old = current_delivery_info(&disposer, 1, vec![1]);
         let fresh = make_delivery_info(1, vec![1]);
         unsettled
-            .update(&fresh.delivery_tag, |entry| {
+            .update(fresh.delivery_tag(), |entry| {
                 entry.info = Some(fresh.clone())
             })
             .unwrap();
@@ -4693,7 +4693,7 @@ mod tests {
             .read()
             .as_ref()
             .unwrap()
-            .contains_key(&fresh.delivery_tag));
+            .contains_key(fresh.delivery_tag()));
         disposer.accept(fresh).await.unwrap();
         assert!(matches!(rx.try_recv().unwrap(), LinkFrame::Disposition(..)));
     }

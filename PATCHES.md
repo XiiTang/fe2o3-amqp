@@ -1623,3 +1623,6 @@ The fork regressions include
 `a_terminal_continuation_retires_the_partial_delivery_route` and
 `detached_dispositions_use_only_the_original_live_session`. They exercise the
 zero-window queue, continued delivery retirement and detached settlement.
+The Windows pool run at `d122a8a2` passed 252 unit and integration tests with
+`transaction`, `acceptor` and `test-util` enabled. The standalone test lock
+selected `tokio-util` 0.7.19, the version used by Boundless.

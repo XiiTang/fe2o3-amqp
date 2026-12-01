@@ -45,6 +45,7 @@ pub(crate) enum SessionFrameBody {
         payload: Payload,
     },
     Disposition(Disposition),
+    DispositionEcho(Disposition),
     Detach(Detach),
 
     // Frames handled by Session
@@ -67,6 +68,7 @@ impl std::fmt::Debug for SessionFrameBody {
                 .field("payload.len", &payload.len())
                 .finish(),
             Self::Disposition(arg0) => f.debug_tuple("Disposition").field(arg0).finish(),
+            Self::DispositionEcho(arg0) => f.debug_tuple("DispositionEcho").field(arg0).finish(),
             Self::Detach(arg0) => f.debug_tuple("Detach").field(arg0).finish(),
             Self::Begin(arg0) => f.debug_tuple("Begin").field(arg0).finish(),
             Self::End(arg0) => f.debug_tuple("End").field(arg0).finish(),

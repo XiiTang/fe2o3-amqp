@@ -20,7 +20,6 @@ pub use receiver::{
     ReceiverTransferProgress,
 };
 pub use sender::Sender;
-use serde_amqp::serialized_size;
 use tokio::sync::mpsc;
 #[cfg(test)]
 use tokio::sync::oneshot;
@@ -330,26 +329,56 @@ where
         }
     }
 
-    fn as_maybe_incomplete_attach(
+    fn as_checked_attach(
         &self,
-        max_frame_size: usize,
         handle: endpoint::OutputHandle,
         is_reattaching: bool,
     ) -> Result<Attach, SendAttachErrorKind> {
-        let mut denominator = 1usize; // This is going to be the denominator
-
-        let mut attach = self.as_attach_inner(handle.clone(), is_reattaching, denominator);
-        // `SizeSerializer` computes the serialized size without allocating a
-        // buffer; only the size is needed here.
-        while serialized_size(&attach).map_err(|_| SendAttachErrorKind::IllegalState)? // This should not happen
-            > max_frame_size
-        {
-            denominator *= 2;
-
-            attach = self.as_attach_inner(handle.clone(), is_reattaching, denominator);
+        let complete = self.as_complete_attach(handle.clone(), is_reattaching);
+        let complete_error = match self.check_control(&complete) {
+            Ok(()) => return Ok(complete),
+            Err(error) => error,
+        };
+        let Some(count) = complete.unsettled.as_ref().map(|map| map.len()) else {
+            return Err(complete_error);
+        };
+        if !matches!(complete_error, SendAttachErrorKind::ControlFrameTooLarge(_)) {
+            return Err(complete_error);
         }
+        let empty_at = count.saturating_add(1);
+        let minimum = self.as_attach_inner(handle.clone(), is_reattaching, empty_at);
+        self.check_control(&minimum)?;
+        let mut denominator = 2;
+        while denominator < empty_at {
+            let attach = self.as_attach_inner(handle.clone(), is_reattaching, denominator);
+            match self.check_control(&attach) {
+                Ok(()) => return Ok(attach),
+                Err(SendAttachErrorKind::ControlFrameTooLarge(_)) => {
+                    denominator = denominator.saturating_mul(2);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(minimum)
+    }
 
-        Ok(attach)
+    fn check_control(&self, control: &impl serde::Serialize) -> Result<(), SendAttachErrorKind> {
+        crate::frames::amqp::check_control(control, self.max_frame_size).map_err(
+            |error| match error {
+                crate::transport::Error::FrameSizeExceeded(size) => size.into(),
+                _ => SendAttachErrorKind::IllegalState,
+            },
+        )
+    }
+
+    async fn retire_unadvertised_attach(&mut self, session: &mpsc::Sender<SessionControl>) {
+        if let Some(attachment) = self.output_handle.take() {
+            // The allocation belongs to this exact attachment. A stopped Session
+            // already reclaims it when it drops its routing state.
+            let _ = session
+                .send(SessionControl::DeallocateLink(attachment))
+                .await;
+        }
     }
 
     /// # Cancel safety
@@ -368,28 +397,7 @@ where
             None => return Err(SendAttachErrorKind::IllegalState),
         };
 
-        let unsettled_map_len = if is_reattaching {
-            // If reattaching, the unsettled map MUST be null
-            //
-            // It is ok to clear the map here because link will always try to send attach
-            // before it handles the remote attach.
-            self.unsettled.clear_for_reattach();
-            None
-        } else {
-            let guard = self.unsettled.read();
-            guard.as_ref().map(|m| m.len())
-        };
-
-        let attach = match unsettled_map_len {
-            Some(0) | None => self.as_complete_attach(handle, is_reattaching),
-            Some(_) => {
-                // The connection engine publishes the negotiated encoder max
-                // frame size before the connection handle is created; links
-                // are only attached after the connection is opened, so the
-                // value is always populated.
-                self.as_maybe_incomplete_attach(self.max_frame_size, handle, is_reattaching)?
-            }
-        };
+        let attach = self.as_checked_attach(handle, is_reattaching)?;
         let incomplete_unsettled = attach.incomplete_unsettled;
         let frame = LinkFrame::Attach(attach);
 
@@ -426,6 +434,9 @@ where
             _ => return Err(SendAttachErrorKind::IllegalState),
         }
 
+        if is_reattaching {
+            self.unsettled.clear_for_reattach();
+        }
         Ok(())
     }
 }

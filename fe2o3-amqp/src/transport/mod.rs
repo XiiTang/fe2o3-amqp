@@ -466,14 +466,19 @@ where
 
     fn start_send(
         mut self: std::pin::Pin<&mut Self>,
-        item: amqp::Frame,
+        mut item: amqp::Frame,
     ) -> Result<(), Self::Error> {
         use std::pin::Pin;
 
         let mut bytesmut = BytesMut::new();
         let max_frame_size = self.framed_write.encoder().max_frame_length();
+        let transfer = matches!(&item.body, amqp::FrameBody::Transfer { .. });
+        item.body.check_outbound_control(max_frame_size)?;
         let mut encoder = amqp::FrameEncoder::new(max_frame_size);
         encoder.encode(item, &mut bytesmut)?;
+        if !transfer {
+            amqp::check_frame_bytes(bytesmut.len(), max_frame_size)?;
+        }
 
         while bytesmut.len() > max_frame_size {
             let partial = bytesmut.split_to(max_frame_size);
@@ -698,6 +703,92 @@ mod tests {
         protocol_header::ProtocolHeaderCodec,
         Transport,
     };
+
+    #[tokio::test]
+    async fn outbound_controls_are_whole_frames_or_typed_refusals() {
+        use tokio::io::AsyncReadExt;
+        fn open(bytes: usize) -> Open {
+            Open {
+                container_id: "x".repeat(bytes).into(),
+                hostname: None,
+                max_frame_size: Default::default(),
+                channel_max: Default::default(),
+                idle_time_out: None,
+                outgoing_locales: None,
+                incoming_locales: None,
+                offered_capabilities: None,
+                desired_capabilities: None,
+                properties: None,
+            }
+        }
+        let exact = (400..512)
+            .find(|bytes| serde_amqp::to_vec(&open(*bytes)).unwrap().len() + 8 == 512)
+            .expect("Open with exactly 512 wire bytes");
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        let mut transport = Transport::bind_to_framed_codec(
+            FramedWrite::new(write, super::length_delimited_encoder(512)),
+            FramedRead::new(read, super::length_delimited_decoder(512)),
+            None,
+        );
+        let refusal = transport
+            .send(Frame::new(0u16, FrameBody::Open(open(exact + 1))))
+            .await;
+        assert!(
+            matches!(refusal, Err(super::Error::FrameSizeExceeded(size)) if size.maximum == 512 && size.observed == 513)
+        );
+        transport
+            .send(Frame::new(0u16, FrameBody::Open(open(exact))))
+            .await
+            .unwrap();
+        drop(transport);
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire.len(), 512);
+        assert_eq!(&wire[..4], &512u32.to_be_bytes());
+        assert_eq!(
+            serde_amqp::from_slice::<Open>(&wire[8..])
+                .unwrap()
+                .container_id,
+            open(exact).container_id
+        );
+    }
+
+    #[tokio::test]
+    async fn required_close_keeps_a_bounded_wire_condition() {
+        use fe2o3_amqp_types::{
+            definitions::{AmqpError, Error, ErrorCondition},
+            performatives::Close,
+        };
+
+        let (client, peer) = tokio::io::duplex(4096);
+        let mut client = Transport::<_, Frame>::bind(client, 512, None);
+        let mut peer = Transport::<_, Frame>::bind(peer, 512, None);
+        for (condition, expected) in [
+            (AmqpError::InternalError.into(), AmqpError::InternalError),
+            (
+                ErrorCondition::Custom("x".repeat(600).into()),
+                AmqpError::ResourceLimitExceeded,
+            ),
+        ] {
+            client
+                .send(Frame::new(
+                    0u16,
+                    FrameBody::Close(Close {
+                        error: Some(Error::new(condition, "x".repeat(600), None)),
+                    }),
+                ))
+                .await
+                .unwrap();
+            let FrameBody::Close(Close { error: Some(error) }) =
+                peer.next().await.unwrap().unwrap().body
+            else {
+                panic!("expected a Close with a wire condition");
+            };
+            assert_eq!(error.condition, expected.into());
+            assert!(error.description.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn test_length_delimited_codec() {

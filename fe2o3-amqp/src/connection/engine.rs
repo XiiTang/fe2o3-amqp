@@ -504,6 +504,14 @@ where
             SessionFrameBody::Disposition(disposition) => {
                 Frame::new(channel, FrameBody::Disposition(disposition))
             }
+            SessionFrameBody::DispositionEcho(mut disposition) => {
+                if let Err(transport::Error::FrameSizeExceeded(_)) =
+                    crate::frames::amqp::check_control(&disposition, self.max_frame_size())
+                {
+                    disposition.state = None;
+                }
+                Frame::new(channel, FrameBody::Disposition(disposition))
+            }
             SessionFrameBody::Detach(detach) => Frame::new(channel, FrameBody::Detach(detach)),
             SessionFrameBody::End(end) => self.connection.on_outgoing_end(channel, end)?,
         };
@@ -775,6 +783,60 @@ mod incoming_tests {
             desired_capabilities: None,
             properties: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_sender_echo_can_settle_without_repeating_an_oversized_state() {
+        use fe2o3_amqp_types::{
+            definitions::Role, messaging::Rejected, performatives::Disposition,
+        };
+
+        let (io, peer_io) = tokio::io::duplex(4096);
+        let mut peer = Transport::<_, Frame>::bind(peer_io, 4096, None);
+        let (_control, control) = mpsc::channel(1);
+        let (_out, outgoing_session_frames) = mpsc::channel(1);
+        let mut engine = ConnectionEngine {
+            transport: Transport::bind(io, 512, None),
+            connection: Connection::new(ConnectionState::Opened, test_open()),
+            control,
+            outgoing_session_frames,
+            heartbeat: HeartBeat::never(),
+            write_pending: false,
+            retired_allocations: Default::default(),
+        };
+        engine
+            .on_outgoing_session_frames(SessionFrame::new(
+                0u16,
+                SessionFrameBody::DispositionEcho(Disposition {
+                    role: Role::Sender,
+                    first: 2,
+                    last: Some(3),
+                    settled: true,
+                    state: Some(
+                        Rejected {
+                            error: Some(definitions::Error::new(
+                                AmqpError::InternalError,
+                                "x".repeat(600),
+                                None,
+                            )),
+                        }
+                        .into(),
+                    ),
+                    batchable: false,
+                }),
+            ))
+            .await
+            .unwrap();
+        engine.transport.flush().await.unwrap();
+        let FrameBody::Disposition(echo) = peer.next().await.unwrap().unwrap().body else {
+            panic!("expected a settlement Disposition");
+        };
+        assert_eq!(
+            (echo.role, echo.first, echo.last),
+            (Role::Sender, 2, Some(3))
+        );
+        assert!(echo.settled);
+        assert!(echo.state.is_none());
     }
 
     #[tokio::test]

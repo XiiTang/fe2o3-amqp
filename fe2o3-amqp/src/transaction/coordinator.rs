@@ -307,7 +307,8 @@ impl TxnCoordinator {
         match disposition_result {
             Ok(_) => Running::Continue,
             Err(disposition_error) => match disposition_error {
-                IllegalLinkStateError::UnsettledCapacityExceeded(_) => {
+                IllegalLinkStateError::ControlFrameTooLarge(_)
+                | IllegalLinkStateError::UnsettledCapacityExceeded(_) => {
                     let error =
                         definitions::Error::new(AmqpError::ResourceLimitExceeded, None, None);
                     let _ = self.inner.close_with_error(Some(error)).await;

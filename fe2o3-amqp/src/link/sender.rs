@@ -1234,12 +1234,44 @@ impl DetachedSender {
                 }
             };
         }
+        let old_binding = (
+            self.inner.link.session_stop_reason.clone(),
+            self.inner.session.clone(),
+            self.inner.outgoing.clone(),
+            self.inner.link.max_frame_size,
+        );
+        let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dispatch = self
+            .inner
+            .link
+            .operation_dispatch
+            .replace(dispatched.clone());
         self.inner.switch_session(session);
         let result = tokio::select! { biased;
             _ = interrupt => Err(SenderResumeErrorKind::Interrupted),
             result = self.inner.resume_incoming_attach(None, false) => result,
         };
+        self.inner.link.operation_dispatch = dispatch;
         let result = match result {
+            Err(SenderResumeErrorKind::AttachError(SenderAttachError::ControlFrameTooLarge(
+                size,
+            ))) => {
+                self.inner
+                    .link
+                    .retire_unadvertised_attach(&self.inner.session)
+                    .await;
+                if dispatched.load(std::sync::atomic::Ordering::Acquire) {
+                    Err(SenderAttachError::ControlFrameTooLarge(size).into())
+                } else {
+                    (
+                        self.inner.link.session_stop_reason,
+                        self.inner.session,
+                        self.inner.outgoing,
+                        self.inner.link.max_frame_size,
+                    ) = old_binding;
+                    Err(SenderResumeErrorKind::AttachTooLargeBeforeDispatch(size))
+                }
+            }
             Err(SenderResumeErrorKind::Interrupted) => {
                 try_as_sender!(self, self.inner.detach_with_error(None).await);
                 Err(SenderResumeErrorKind::Interrupted)

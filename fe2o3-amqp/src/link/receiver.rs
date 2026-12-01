@@ -2468,13 +2468,6 @@ impl ReceiverInner<ReceiverLink<Target>> {
         let unsettled = self.link.unsettled.clone();
         unsettled
             .until_terminated(async {
-                self.link
-                    .unsettled
-                    .update_all(|_, entry| {
-                        entry.info = None;
-                        entry.resumed = false;
-                    })
-                    .map_err(ReceiverAttachError::from)?;
                 self.reallocate_output_handle().await?;
 
                 let exchange = match initial_remote_attach.take() {
@@ -2672,14 +2665,41 @@ impl DetachedReceiver {
                 }
             };
         }
+        let old_binding = (
+            self.inner.link.session_stop_reason.clone(),
+            self.inner.session.clone(),
+            self.inner.outgoing.clone(),
+            self.inner.link.max_frame_size,
+        );
         self.inner.switch_session(session);
         let result = tokio::select! { biased;
             _ = interrupt => Err(ReceiverResumeErrorKind::Interrupted),
             result = self.inner.resume_incoming_attach(None, false) => result,
         };
-        if matches!(&result, Err(ReceiverResumeErrorKind::Interrupted)) {
-            try_as_recver!(self, self.inner.detach_with_error(None).await);
-        }
+        let result = match result {
+            Err(ReceiverResumeErrorKind::AttachError(
+                ReceiverAttachError::ControlFrameTooLarge(size),
+            )) => {
+                // A receiver Resume exchanges one Attach. This error returns
+                // before that exchange can change the retained delivery receipts.
+                self.inner
+                    .link
+                    .retire_unadvertised_attach(&self.inner.session)
+                    .await;
+                (
+                    self.inner.link.session_stop_reason,
+                    self.inner.session,
+                    self.inner.outgoing,
+                    self.inner.link.max_frame_size,
+                ) = old_binding;
+                Err(ReceiverResumeErrorKind::AttachTooLargeBeforeDispatch(size))
+            }
+            Err(ReceiverResumeErrorKind::Interrupted) => {
+                try_as_recver!(self, self.inner.detach_with_error(None).await);
+                Err(ReceiverResumeErrorKind::Interrupted)
+            }
+            result => result,
+        };
         match result {
             Ok(exchange) => {
                 let receiver = Receiver { inner: *self.inner };

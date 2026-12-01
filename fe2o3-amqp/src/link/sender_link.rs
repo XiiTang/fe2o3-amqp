@@ -994,6 +994,15 @@ where
     type AttachExchange = SenderAttachExchange;
     type AttachError = SenderAttachError;
 
+    fn attach_frame_size_error(
+        error: &Self::AttachError,
+    ) -> Option<&crate::frames::amqp::FrameSizeExceeded> {
+        match error {
+            SenderAttachError::ControlFrameTooLarge(size) => Some(size),
+            _ => None,
+        }
+    }
+
     fn on_incoming_attach(
         &mut self,
         attach: Attach,
@@ -1144,6 +1153,10 @@ where
             (report.0)(&attach_error);
         }
         match attach_error {
+            SenderAttachError::ControlFrameTooLarge(_) => {
+                self.retire_unadvertised_attach(session).await;
+                attach_error
+            }
             SenderAttachError::UnsettledCapacityExceeded(_)
             | SenderAttachError::NativeBufferTooLarge
             | SenderAttachError::SessionStopped(_)

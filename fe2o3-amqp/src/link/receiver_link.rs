@@ -271,18 +271,21 @@ where
                     }
                 });
 
-                let unsettled_state = self.unsettled.dispose(&delivery_info, settled, &state)?;
-
-                // Only dispose if message is found in unsettled map
+                let disposition = Disposition {
+                    role: Role::Receiver,
+                    first: delivery_info.delivery_id,
+                    last: None,
+                    settled,
+                    state: Some(state),
+                    batchable,
+                };
+                let unsettled_state = self.unsettled.dispose_checked(
+                    &delivery_info,
+                    settled,
+                    disposition.state.as_ref().expect("local disposition state"),
+                    || self.check_control(&disposition),
+                )?;
                 if unsettled_state.is_some() {
-                    let disposition = Disposition {
-                        role: Role::Receiver,
-                        first: delivery_info.delivery_id,
-                        last: None,
-                        settled,
-                        state: Some(state),
-                        batchable,
-                    };
                     let frame = LinkFrame::Disposition(disposition, delivery_info.attachment);
                     writer
                         .send(frame)
@@ -326,18 +329,50 @@ where
                             .unwrap_or(false)
                     });
                 }
-                let chunk_inds = consecutive_chunk_indices(&delivery_infos);
-
-                let mut prev_ind = 0;
-                for ind in chunk_inds {
-                    let slice = &delivery_infos[prev_ind..ind];
-                    self.dispose_consecutive(writer, slice, settled, state.clone(), batchable)
-                        .await?; // cancel safe
-                    prev_ind = ind;
+                if delivery_infos.is_empty() {
+                    return Ok(());
                 }
-                let final_slice = &delivery_infos[prev_ind..];
-                self.dispose_consecutive(writer, final_slice, settled, state, batchable)
-                    .await // cancel safe
+                let chunk_ends = consecutive_chunk_indices(&delivery_infos);
+                let slices = || {
+                    let mut start = 0;
+                    let infos = &delivery_infos;
+                    chunk_ends
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(delivery_infos.len()))
+                        .map(move |end| {
+                            let slice = &infos[start..end];
+                            start = end;
+                            slice
+                        })
+                };
+                let disposition_for = |slice: &[DeliveryInfo]| {
+                    let settled = settled.unwrap_or_else(|| {
+                        matches!(
+                            slice[0]
+                                .rcv_settle_mode
+                                .as_ref()
+                                .unwrap_or(&self.rcv_settle_mode),
+                            ReceiverSettleMode::First
+                        )
+                    });
+                    Disposition {
+                        role: Role::Receiver,
+                        first: slice[0].delivery_id,
+                        last: slice.last().map(|entry| entry.delivery_id),
+                        settled,
+                        state: Some(state.clone()),
+                        batchable,
+                    }
+                };
+                for slice in slices() {
+                    self.check_control(&disposition_for(slice))?;
+                }
+                for slice in slices() {
+                    self.dispose_consecutive(writer, slice, disposition_for(slice))
+                        .await?;
+                }
+                Ok(())
             })
             .await?
     }
@@ -410,37 +445,13 @@ impl<T> ReceiverLink<T> {
         &self,
         writer: &crate::session::transfer_queue::Sender,
         consecutive_infos: &[DeliveryInfo],
-        settled: Option<bool>,
-        state: DeliveryState,
-        batchable: bool,
+        disposition: Disposition,
     ) -> Result<(), DispositionError> {
-        // This shouldn't happen but just being cautious
-        if consecutive_infos.is_empty() {
-            return Ok(());
-        }
-
-        let settled = settled.unwrap_or({
-            match consecutive_infos[0]
-                .rcv_settle_mode
-                .as_ref()
-                .unwrap_or(&self.rcv_settle_mode)
-            {
-                ReceiverSettleMode::First => true,
-                ReceiverSettleMode::Second => false,
-            }
-        });
-
-        self.unsettled
-            .dispose_many(consecutive_infos, settled, &state)?;
-
-        let disposition = Disposition {
-            role: Role::Receiver,
-            first: consecutive_infos[0].delivery_id,
-            last: consecutive_infos.last().map(|el| el.delivery_id),
-            settled,
-            state: Some(state),
-            batchable,
-        };
+        self.unsettled.dispose_many(
+            consecutive_infos,
+            disposition.settled,
+            disposition.state.as_ref().expect("local disposition state"),
+        )?;
         let frame = LinkFrame::Disposition(disposition, consecutive_infos[0].attachment);
         writer
             .send(frame)
@@ -575,6 +586,15 @@ where
 {
     type AttachExchange = ReceiverAttachExchange;
     type AttachError = ReceiverAttachError;
+
+    fn attach_frame_size_error(
+        error: &Self::AttachError,
+    ) -> Option<&crate::frames::amqp::FrameSizeExceeded> {
+        match error {
+            ReceiverAttachError::ControlFrameTooLarge(size) => Some(size),
+            _ => None,
+        }
+    }
 
     fn on_incoming_attach(
         &mut self,
@@ -734,6 +754,10 @@ where
             (report.0)(&attach_error);
         }
         match attach_error {
+            ReceiverAttachError::ControlFrameTooLarge(_) => {
+                self.retire_unadvertised_attach(session).await;
+                attach_error
+            }
             // Errors that indicate failed attachment
             ReceiverAttachError::SessionStopped(_)
             | ReceiverAttachError::IllegalState
@@ -941,7 +965,12 @@ where
             return Ok(ReceiverAttachExchange::Complete);
         }
 
-        // Ok(Self::AttachExchange::Complete)
+        // The outbound Attach has been sent. A local size refusal must leave
+        // the original delivery identities untouched.
+        self.unsettled.update_all(|_, entry| {
+            entry.info = None;
+            entry.resumed = false;
+        })?;
         self.handle_unsettled_in_attach(remote_attach.unsettled, remote_attach.incomplete_unsettled)
             .map_err(Into::into)
     }
@@ -995,6 +1024,48 @@ mod tests {
     use crate::link::receiver_link::count_number_of_sections_and_offset;
 
     use super::is_consecutive;
+
+    #[test]
+    fn attach_reduces_only_unsettled_entries_to_fit_the_wire() {
+        use super::*;
+
+        let mut local = OrderedMap::new();
+        let tag = DeliveryTag::from(vec![1; 600]);
+        local.insert(tag, receiver_delivery::ReceiverDelivery::new(None));
+        let store = Arc::new(unsettled_store::Store::new(Some(local), None).unwrap());
+        let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 1,
+            available: 0,
+            drain: false,
+            properties: None,
+        }));
+        let mut link = Receiver::builder()
+            .name("resume")
+            .source("source")
+            .target("target")
+            .create_link(
+                store.clone(),
+                crate::endpoint::OutputAttachment::for_tests(0),
+                flow,
+                Arc::new(OnceLock::new()),
+                508,
+            );
+        let handle = link.output_handle.as_ref().unwrap().handle.clone();
+        let attach = link.as_checked_attach(handle.clone(), false).unwrap();
+        assert!(attach.incomplete_unsettled);
+        assert!(attach.unsettled.unwrap().is_empty());
+        assert_eq!(store.usage().0, 1);
+
+        link.name = "x".repeat(600);
+        assert!(matches!(
+            link.as_checked_attach(handle, false),
+            Err(super::super::SendAttachErrorKind::ControlFrameTooLarge(size))
+                if size.maximum == 512 && size.observed > 512
+        ));
+        assert_eq!(store.usage().0, 1);
+    }
 
     #[test]
     fn recovery_reconciles_only_complete_peer_maps_and_preserves_local_progress() {

@@ -12,6 +12,71 @@ use crate::Payload;
 
 use super::{Error, FRAME_TYPE_AMQP};
 
+/// A single outbound control frame exceeded the peer's frame ceiling.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("outbound frame is {observed} bytes, maximum {maximum}")]
+pub struct FrameSizeExceeded {
+    /// The full wire ceiling, including the size prefix.
+    pub maximum: usize,
+    /// The full encoded size, including the size prefix.
+    pub observed: usize,
+}
+
+pub(crate) fn check_frame_bytes(
+    encoded: usize,
+    encoder_maximum: usize,
+) -> Result<(), FrameSizeExceeded> {
+    if encoded <= encoder_maximum {
+        return Ok(());
+    }
+    Err(FrameSizeExceeded {
+        maximum: encoder_maximum.saturating_add(4),
+        observed: encoded.saturating_add(4),
+    })
+}
+
+pub(crate) fn check_control(
+    control: &impl Serialize,
+    encoder_maximum: usize,
+) -> Result<(), crate::transport::Error> {
+    // The length-delimited writer adds the size field after encoding.
+    let encoded = serde_amqp::serialized_size(control)?.saturating_add(4);
+    check_frame_bytes(encoded, encoder_maximum).map_err(Into::into)
+}
+
+fn fit_error_control<T: Serialize>(
+    control: &mut T,
+    maximum: usize,
+    error: impl Fn(&mut T) -> &mut Option<fe2o3_amqp_types::definitions::Error>,
+) -> Result<(), crate::transport::Error> {
+    use crate::transport::Error;
+    match check_control(control, maximum) {
+        Err(Error::FrameSizeExceeded(_)) if error(control).is_some() => {}
+        result => return result,
+    }
+    error(control)
+        .as_mut()
+        .expect("checked control diagnostic")
+        .info = None;
+    match check_control(control, maximum) {
+        Err(Error::FrameSizeExceeded(_)) => {}
+        result => return result,
+    }
+    error(control)
+        .as_mut()
+        .expect("checked control diagnostic")
+        .description = None;
+    match check_control(control, maximum) {
+        Err(Error::FrameSizeExceeded(_)) => {}
+        result => return result,
+    }
+    error(control)
+        .as_mut()
+        .expect("checked control diagnostic")
+        .condition = fe2o3_amqp_types::definitions::AmqpError::ResourceLimitExceeded.into();
+    check_control(control, maximum)
+}
+
 /// Internal proof that an incoming Transfer was refused before link consumption.
 #[doc(hidden)]
 pub struct RefusedTransfer {
@@ -354,6 +419,25 @@ pub enum FrameBody {
 
     /// An empty frame used only for resetting idle timeout
     Empty,
+}
+
+impl FrameBody {
+    pub(crate) fn check_outbound_control(
+        &mut self,
+        maximum: usize,
+    ) -> Result<(), crate::transport::Error> {
+        match self {
+            Self::Attach(body) => check_control(body, maximum),
+            Self::Begin(body) => check_control(body, maximum),
+            Self::Open(body) => check_control(body, maximum),
+            Self::Flow(body) => check_control(body, maximum),
+            Self::Disposition(body) => check_control(body, maximum),
+            Self::Detach(body) => fit_error_control(body, maximum, |body| &mut body.error),
+            Self::End(body) => fit_error_control(body, maximum, |body| &mut body.error),
+            Self::Close(body) => fit_error_control(body, maximum, |body| &mut body.error),
+            Self::Transfer { .. } | Self::TransferRefused(_) | Self::Empty => Ok(()),
+        }
+    }
 }
 
 impl std::fmt::Debug for FrameBody {

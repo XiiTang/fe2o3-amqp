@@ -313,6 +313,16 @@ impl Store<ReceiverDelivery> {
         settled: bool,
         state: &DeliveryState,
     ) -> Result<Option<ReceiverDelivery>, IllegalLinkStateError> {
+        self.dispose_checked(info, settled, state, || Ok(()))
+    }
+
+    pub fn dispose_checked(
+        &self,
+        info: &DeliveryInfo,
+        settled: bool,
+        state: &DeliveryState,
+        check: impl FnOnce() -> Result<(), IllegalLinkStateError>,
+    ) -> Result<Option<ReceiverDelivery>, IllegalLinkStateError> {
         let mut write = self.write();
         write.ensure_open()?;
         let Some(value) = write
@@ -330,6 +340,7 @@ impl Store<ReceiverDelivery> {
         {
             return Err(IllegalLinkStateError::IllegalState);
         }
+        check()?;
         if settled {
             return Ok(write.remove(info.delivery_tag()));
         }

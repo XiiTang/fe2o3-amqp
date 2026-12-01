@@ -260,13 +260,17 @@ where
                     .await?;
                 }
             }
+            SessionFrameBody::DispositionEcho(_) => unreachable!("outgoing-only settlement echo"),
             SessionFrameBody::Disposition(disposition) => {
                 if let Some(dispositions) = self.session.on_incoming_disposition(disposition)? {
                     for disposition in dispositions {
-                        let disposition =
-                            self.session.on_outgoing_disposition(disposition, None)?;
+                        let mut frame = self.session.on_outgoing_disposition(disposition, None)?;
+                        let SessionFrameBody::Disposition(disposition) = frame.body else {
+                            unreachable!("Session produced a settlement echo")
+                        };
+                        frame.body = SessionFrameBody::DispositionEcho(disposition);
                         self.outgoing
-                            .send(disposition)
+                            .send(frame)
                             .await
                             // The receiving half must have dropped, and thus the `Connection`
                             // event loop has stopped. It should be treated as an io error

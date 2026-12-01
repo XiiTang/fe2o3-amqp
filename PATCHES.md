@@ -1635,3 +1635,24 @@ maximum from that comparison through the refusal. Boundless's
 The native `a_begin_channel_is_associated_before_any_begin_can_escape` regression
 checks that exhaustion reports maximum zero, sends no Begin and leaves the
 admission callback uncalled.
+
+## Keep non-Transfer performatives whole
+
+Upstream v0.18.0 and v0.18.4 give one serialized body to the length-delimited
+writer and slice oversized output indiscriminately. Transfer is the only performative
+that carries legal continuations. Keep its continuation encoder. Check whole
+controls at the codec and preflight Attach and receiver Disposition before
+mutating link or delivery custody. Boundless projects the original size refusal
+through its opening, Attach, Resume and Dispose answers. The receiver Store
+still owns stale receipt validation, and Attach still reduces recoverable state.
+An unadvertised Attach releases its exact allocation. A Resume refused before
+its first Attach returns the original Session bindings with the size refusal.
+Mandatory native teardown
+keeps its original result while shortening the wire diagnostic if needed. Sender
+settlement echoes can carry settlement alone when the optional repeated state
+will not fit. `outbound_controls_are_whole_frames_or_typed_refusals` checks 512
+and 513 wire bytes and proves the refused frame sends no bytes.
+`attach_reduces_only_unsettled_entries_to_fit_the_wire` checks Attach reduction
+and refusal of a large irreducible envelope. `required_close_keeps_a_bounded_wire_condition`
+and `a_sender_echo_can_settle_without_repeating_an_oversized_state` check the
+required wire replies.

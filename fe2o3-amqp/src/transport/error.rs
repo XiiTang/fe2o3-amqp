@@ -12,6 +12,9 @@ cfg_scram! {
 /// Transport error
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// An outbound control cannot fit a single frame.
+    #[error(transparent)]
+    FrameSizeExceeded(#[from] frames::amqp::FrameSizeExceeded),
     /// IO error
     #[error("IO Error {0:?}")]
     Io(#[from] io::Error),

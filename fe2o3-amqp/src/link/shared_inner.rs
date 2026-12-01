@@ -275,12 +275,13 @@ where
     T::Link: LinkDetach<DetachError = DetachError>,
     <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
 {
-    if let Err(_attach_error) = reattach_for_close(link_inner).await {
+    if let Err(attach_error) = reattach_for_close(link_inner).await {
+        if let Some(size) = T::Link::attach_frame_size_error(&attach_error) {
+            return Err(size.clone().into());
+        }
         // The reattach that completes the AMQP 1.0 §2.6.6 handshake failed.
-        // This helper is generic over the link type, so the concrete
-        // `AttachError` cannot be inspected here and `DetachError` cannot
-        // carry it. The cause is derived from the shared session stop reason;
-        // with none recorded the error is `IllegalState`.
+        // For other refusals the cause comes from the shared session stop reason.
+        // With none recorded the error is `IllegalState`.
         //
         // The faithful mappings are `SessionStopped` -> `SessionStopped`,
         // `IllegalState` -> `IllegalState`, and `RemoteClosedWithError` ->

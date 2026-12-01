@@ -77,6 +77,10 @@ pub(crate) trait LinkAttach {
     type AttachExchange: Send;
     type AttachError: Send + From<crate::link::UnsettledCapacityExceeded>;
 
+    fn attach_frame_size_error(
+        error: &Self::AttachError,
+    ) -> Option<&crate::frames::amqp::FrameSizeExceeded>;
+
     fn on_incoming_attach(
         &mut self,
         attach: Attach,

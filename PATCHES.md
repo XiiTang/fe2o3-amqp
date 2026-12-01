@@ -1623,3 +1623,15 @@ The fork regressions include
 `a_terminal_continuation_retires_the_partial_delivery_route` and
 `detached_dispositions_use_only_the_original_live_session`. They exercise the
 zero-window queue, continued delivery retirement and detached settlement.
+
+## Preserve the effective channel maximum in Begin refusal
+
+Upstream v0.18.0 and v0.18.4 compare the free outgoing channel with
+`agreed_channel_max` and returns a fieldless `ChannelMaxReached`. The Session
+builders and acceptor project it to an equally fieldless `LocalChannelMaxReached`.
+Keep their existing allocation, refusal and acceptor Close paths and carry the
+maximum from that comparison through the refusal. Boundless's
+`protocols::amqp1::failure::begin` projects it as `capacity_full.maximum`.
+The native `a_begin_channel_is_associated_before_any_begin_can_escape` regression
+checks that exhaustion reports maximum zero, sends no Begin and leaves the
+admission callback uncalled.

@@ -270,7 +270,7 @@ impl SessionAcceptor {
                 let outgoing_channel = match connection.allocate_session(incoming_tx).await {
                     Ok(channel) => channel,
                     Err(error) => match error {
-                        AllocSessionError::ChannelMaxReached => {
+                        AllocSessionError::ChannelMaxReached { maximum } => {
                             let error = definitions::Error::new(
                                 ConnectionError::FramingError,
                                 "Exceeding channel-max".to_string(),
@@ -286,7 +286,7 @@ impl SessionAcceptor {
                                     ))
                                 })?;
 
-                            return Err(BeginError::LocalChannelMaxReached);
+                            return Err(BeginError::LocalChannelMaxReached { maximum });
                         }
                         other => return Err(other.into()),
                     },

@@ -659,7 +659,9 @@ impl endpoint::Connection for Connection {
 
         // check if there is enough
         if outgoing_channel > self.agreed_channel_max as usize {
-            Err(AllocSessionError::ChannelMaxReached)
+            Err(AllocSessionError::ChannelMaxReached {
+                maximum: self.agreed_channel_max,
+            })
         } else {
             entry.insert(Arc::new(tx));
             Ok(OutgoingChannel(outgoing_channel as u16))

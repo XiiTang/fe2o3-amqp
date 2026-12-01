@@ -275,8 +275,8 @@ pub(crate) enum AllocSessionError {
     #[error("The connection stopped: {:?}", .0)]
     ConnectionStopped(ConnectionStopReason),
 
-    #[error("Reached connection channel max")]
-    ChannelMaxReached,
+    #[error("Reached negotiated channel maximum {maximum}")]
+    ChannelMaxReached { maximum: u16 },
 }
 
 pub(crate) enum DeallcoSessionError {

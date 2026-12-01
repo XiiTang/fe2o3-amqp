@@ -52,9 +52,12 @@ pub enum BeginError {
     #[error("Remote ended with error")]
     RemoteEndedWithError(definitions::Error),
 
-    /// Channel max reached
-    #[error("Local channel-max reached")]
-    LocalChannelMaxReached,
+    /// No free channel at or below the negotiated maximum
+    #[error("Reached negotiated channel maximum {maximum}")]
+    LocalChannelMaxReached {
+        /// The greatest usable channel number negotiated by the peers.
+        maximum: u16,
+    },
 }
 
 impl From<AllocSessionError> for BeginError {
@@ -62,7 +65,9 @@ impl From<AllocSessionError> for BeginError {
         match error {
             AllocSessionError::ConnectionNotOpened => Self::ConnectionNotOpened,
             AllocSessionError::ConnectionStopped(reason) => Self::ConnectionStopped(reason),
-            AllocSessionError::ChannelMaxReached => Self::LocalChannelMaxReached,
+            AllocSessionError::ChannelMaxReached { maximum } => {
+                Self::LocalChannelMaxReached { maximum }
+            }
         }
     }
 }

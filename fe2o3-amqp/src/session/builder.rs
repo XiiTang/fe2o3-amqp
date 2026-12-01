@@ -340,9 +340,9 @@ impl Builder {
             let outgoing_channel = match connection.allocate_session(incoming_tx).await {
                 Ok(channel) => channel,
                 Err(alloc_error) => match alloc_error {
-                    AllocSessionError::ChannelMaxReached => {
+                    AllocSessionError::ChannelMaxReached { maximum } => {
                         // Locally initiating session exceeded channel max
-                        return Err(BeginError::LocalChannelMaxReached);
+                        return Err(BeginError::LocalChannelMaxReached { maximum });
                     }
                     other => return Err(other.into()),
                 },
@@ -467,9 +467,9 @@ impl Builder {
             let outgoing_channel = match connection.allocate_session(incoming_tx).await {
                 Ok(channel) => channel,
                 Err(alloc_error) => match alloc_error {
-                    AllocSessionError::ChannelMaxReached => {
+                    AllocSessionError::ChannelMaxReached { maximum } => {
                         // Locally initiating session exceeded channel max
-                        return Err(BeginError::LocalChannelMaxReached);
+                        return Err(BeginError::LocalChannelMaxReached { maximum });
                     }
                     other => return Err(other.into()),
                 },
@@ -538,9 +538,9 @@ impl Builder {
             let outgoing_channel = match connection.allocate_session(incoming_tx).await {
                 Ok(channel) => channel,
                 Err(alloc_error) => match alloc_error {
-                    AllocSessionError::ChannelMaxReached => {
+                    AllocSessionError::ChannelMaxReached { maximum } => {
                         // Locally initiating session exceeded channel max
-                        return Err(BeginError::LocalChannelMaxReached);
+                        return Err(BeginError::LocalChannelMaxReached { maximum });
                     }
                     other => return Err(other.into()),
                 },
@@ -735,7 +735,7 @@ mod tests {
                     calls.fetch_add(1, Ordering::AcqRel);
                 })
                 .await,
-            Err(BeginError::LocalChannelMaxReached)
+            Err(BeginError::LocalChannelMaxReached { maximum: 0 })
         ));
         assert_eq!(count.load(Ordering::Acquire), 0);
         assert_eq!(wire.lock().unwrap().len(), before);

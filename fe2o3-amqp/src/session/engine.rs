@@ -1167,7 +1167,10 @@ mod detached_attachment_tests {
         util::Producer,
         Payload,
     };
-    use fe2o3_amqp_types::performatives::{Detach, Flow, Transfer};
+    use fe2o3_amqp_types::{
+        definitions::Role,
+        performatives::{Attach, Detach, Flow, Transfer},
+    };
     use tokio::sync::Semaphore;
 
     #[derive(Clone, Copy, Debug)]
@@ -1223,9 +1226,7 @@ mod detached_attachment_tests {
         }
     }
     impl Harness {
-        /// Allocates a sender link named `name` and attaches it as the peer's
-        /// input handle 0.
-        fn attach(&mut self, name: &str) -> OutputAttachment {
+        fn allocate(&mut self, name: &str) -> OutputAttachment {
             let (tx, inbox) = mpsc::channel(4);
             self._link_inboxes.push(inbox);
             let flow = Arc::new(LinkFlowState::sender(LinkFlowStateInner {
@@ -1241,11 +1242,15 @@ mod detached_attachment_tests {
                 Producer::new(Arc::new(tokio::sync::Notify::new()), flow),
                 Arc::new(Store::new(None, None).unwrap()),
             );
-            let attachment = self
-                .engine
+            self.engine
                 .session
                 .allocate_link(name.into(), Some(relay))
-                .unwrap();
+                .unwrap()
+        }
+        /// Allocates a sender link named `name` and attaches it as the peer's
+        /// input handle 0.
+        fn attach(&mut self, name: &str) -> OutputAttachment {
+            let attachment = self.allocate(name);
             let relay = self
                 .engine
                 .session
@@ -1292,6 +1297,70 @@ mod detached_attachment_tests {
                 .on_incoming(SessionFrame::new(0u16, SessionFrameBody::Flow(flow)))
                 .await
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declined_attach_keeps_its_closing_reply_across_suspension_dispatch() {
+        for issued_first in [false, true] {
+            let mut h = harness();
+            let link = h.allocate("resume");
+            let suspension = || {
+                LinkFrame::Detach(
+                    Detach {
+                        handle: link.handle.clone().into(),
+                        closed: false,
+                        error: None,
+                    },
+                    link.id,
+                )
+            };
+            if issued_first {
+                h.handle(suspension()).await;
+                assert!(matches!(
+                    h.written.try_recv().unwrap().body,
+                    SessionFrameBody::Detach(Detach { closed: false, .. })
+                ));
+            }
+            let refused = Attach {
+                name: "resume".into(),
+                role: Role::Receiver,
+                handle: 0u32.into(),
+                snd_settle_mode: Default::default(),
+                rcv_settle_mode: Default::default(),
+                source: None,
+                target: None,
+                unsettled: None,
+                incomplete_unsettled: false,
+                initial_delivery_count: None,
+                max_message_size: None,
+                offered_capabilities: None,
+                desired_capabilities: None,
+                properties: None,
+            };
+            h.engine
+                .on_incoming(SessionFrame::new(0u16, SessionFrameBody::Attach(refused)))
+                .await
+                .unwrap();
+            if !issued_first {
+                h.handle(suspension()).await;
+                assert!(matches!(
+                    h.written.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+            }
+            h.peer_detaches().await;
+            assert!(matches!(
+                h.written.try_recv().unwrap().body,
+                SessionFrameBody::Detach(Detach { handle, closed: true, .. })
+                    if handle == link.handle.clone().into()
+            ));
+            assert!(matches!(
+                h.written.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert!(h.engine.session.close_pending.is_empty());
+            assert!(h.engine.session.link_name_by_output_handle.is_empty());
         }
     }
     fn transfer(attachment: AttachmentId, tag: u8, permit: &Arc<Semaphore>) -> LinkFrame {

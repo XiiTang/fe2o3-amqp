@@ -29,7 +29,7 @@ use crate::{
         self, AttachmentId, IncomingChannel, InputHandle, LinkFlow, OutgoingChannel,
         OutputAttachment, OutputHandle,
     },
-    link::{LinkFrame, LinkRelay, LinkRelayError, RouteChange, SessionStopReason},
+    link::{attach_declined, LinkFrame, LinkRelay, LinkRelayError, RouteChange, SessionStopReason},
     util::Constant,
     Payload,
 };
@@ -433,7 +433,7 @@ pub struct Session {
 
     // local links by output handle, with the attachment each handle is
     // allocated to
-    pub(crate) link_name_by_output_handle: Slab<(String, AttachmentId)>,
+    pub(crate) link_name_by_output_handle: Slab<OutputLink>,
     pub(crate) link_by_name: HashMap<String, Option<LinkRelay<OutputAttachment>>>,
     pub(crate) link_by_input_handle: HashMap<InputHandle, LinkRelay<OutputAttachment>>,
     // Attachments whose own detach/close has been sent and is still awaiting
@@ -442,6 +442,13 @@ pub struct Session {
     // The role in a route key belongs to the peer.
     pub(crate) delivery_tag_by_id: HashMap<(Role, DeliveryNumber), DeliveryRoute>,
     pub(crate) delivery_routes: transfer_queue::Routes,
+}
+
+#[derive(Debug)]
+pub(crate) struct OutputLink {
+    name: String,
+    id: AttachmentId,
+    declined: bool,
 }
 
 #[derive(Debug)]
@@ -541,7 +548,7 @@ impl Session {
     ) -> bool {
         self.link_name_by_output_handle
             .get(handle.0 as usize)
-            .is_some_and(|(_, current)| *current == id)
+            .is_some_and(|slot| slot.id == id)
             && !self.close_pending.contains(&OutputAttachment {
                 handle: handle.clone(),
                 id,
@@ -844,7 +851,11 @@ impl endpoint::Session for Session {
             id: AttachmentId::allocate(),
         };
 
-        entry.insert((link_name.clone(), attachment.id));
+        entry.insert(OutputLink {
+            name: link_name.clone(),
+            id: attachment.id,
+            declined: false,
+        });
         let value = link_relay.map(|val| val.with_output_handle(attachment.clone()));
         self.link_by_name.insert(link_name, value);
         Ok(attachment)
@@ -889,14 +900,14 @@ impl endpoint::Session for Session {
         if !self
             .link_name_by_output_handle
             .get(attachment.handle.0 as usize)
-            .is_some_and(|(_, current)| *current == attachment.id)
+            .is_some_and(|slot| slot.id == attachment.id)
         {
             return false;
         }
-        let (name, _) = self
+        let slot = self
             .link_name_by_output_handle
             .remove(attachment.handle.0 as usize);
-        let _ = self.link_by_name.remove(&name);
+        let _ = self.link_by_name.remove(&slot.name);
         self.remote_incoming_window_exhausted_buffer
             .retain(|(_, id, ..)| *id != attachment.id);
         true
@@ -925,6 +936,26 @@ impl endpoint::Session for Session {
         match self.link_by_name.get_mut(&attach.name) {
             Some(link) => match link.take() {
                 Some(mut relay) => {
+                    let declined = match &relay {
+                        LinkRelay::Sender { output_handle, .. }
+                            if attach_declined(&attach, &Role::Receiver) =>
+                        {
+                            Some(output_handle)
+                        }
+                        LinkRelay::Receiver { output_handle, .. }
+                            if attach_declined(&attach, &Role::Sender) =>
+                        {
+                            Some(output_handle)
+                        }
+                        _ => None,
+                    };
+                    if let Some(slot) = declined.and_then(|attachment| {
+                        self.link_name_by_output_handle
+                            .get_mut(attachment.handle.0 as usize)
+                            .filter(|slot| slot.id == attachment.id)
+                    }) {
+                        slot.declined = true;
+                    }
                     // Only Sender need to update the receiver settle mode
                     // because the sender needs to echo a disposition if
                     // rcv-settle-mode is 1
@@ -1123,7 +1154,14 @@ impl endpoint::Session for Session {
                 // If the link is in `close_pending`, this detach answers the
                 // one the link sent itself; otherwise the peer detached the
                 // link on its own.
-                let remote_initiated = !self.close_pending.remove(&output_handle);
+                let waiting = self.close_pending.remove(&output_handle);
+                let declined = self
+                    .link_name_by_output_handle
+                    .get(output_handle.handle.0 as usize)
+                    .is_some_and(|slot| slot.id == output_handle.id && slot.declined);
+                // A closing refusal answers its null Attach even if the
+                // interrupted local suspension Detach crossed it.
+                let remote_initiated = !waiting || (declined && detach.closed);
                 if !remote_initiated {
                     // Ordinary detach already released its allocation on send;
                     // a half-open one kept this exact name/relay until now.
@@ -1451,11 +1489,19 @@ impl endpoint::Session for Session {
         // Before its answering Attach, the relay still lives by name. Keep
         // that existing allocation for the late Attach/Detach, while the same
         // close_pending entry blocks every queued Transfer and link Flow.
+        let slot = self
+            .link_name_by_output_handle
+            .get(attachment.handle.0 as usize)
+            .expect("the attachment still owns its output slot");
+        if expects_echo && !detach.closed && slot.declined {
+            // The null Attach already refused suspension. The relay still
+            // owns the peer's closing Detach and its matching closing reply.
+            return None;
+        }
         let pending_attach = expects_echo
             && self
-                .link_name_by_output_handle
-                .get(attachment.handle.0 as usize)
-                .and_then(|(name, _)| self.link_by_name.get(name))
+                .link_by_name
+                .get(&slot.name)
                 .is_some_and(Option::is_some);
         if !pending_attach {
             self.deallocate_link(&attachment);

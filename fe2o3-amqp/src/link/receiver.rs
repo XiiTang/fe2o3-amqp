@@ -2638,26 +2638,13 @@ impl DetachedReceiver {
         self.inner.link.unsettled().check()
     }
 
-    /// Resume with an explicit interruption future while retaining ownership.
-    /// An interrupted admitted Attach completes upstream's nonclosing Detach
-    /// cleanup before custody returns; an already Detached link sends nothing.
+    /// Resume under an explicit interruption future. An interruption starts
+    /// native suspension immediately. A refused Attach still carries the
+    /// original endpoint with its matching closing Detach pending.
     pub async fn resume_on_session_until<R>(
-        self,
-        session: &SessionHandle<R>,
-        interrupt: impl std::future::Future<Output = ()>,
-    ) -> Result<ResumingReceiver, ReceiverResumeError> {
-        self.resume_on_session_with_attach_grace(session, interrupt, std::future::ready(()))
-            .await
-    }
-
-    /// A departed Resume can wait under its recovery allowance for an outstanding
-    /// Attach answer before choosing its Detach. A declined Attach transfers its
-    /// existing peer-initiated Detach duty back to the caller.
-    pub async fn resume_on_session_with_attach_grace<R>(
         mut self,
         session: &SessionHandle<R>,
         interrupt: impl std::future::Future<Output = ()>,
-        attach_grace: impl std::future::Future<Output = ()>,
     ) -> Result<ResumingReceiver, ReceiverResumeError> {
         if let Err(error) = self.inner.link.unsettled.check() {
             return Err(ReceiverResumeError {
@@ -2707,19 +2694,19 @@ impl DetachedReceiver {
                 ) = old_binding;
                 Err(ReceiverResumeErrorKind::AttachTooLargeBeforeDispatch(size))
             }
-            Err(ReceiverResumeErrorKind::Interrupted) => {
-                if let Some(refusal) =
-                    super::shared_inner::interrupted_attach_refusal(&mut *self.inner, attach_grace)
-                        .await
+            Err(ReceiverResumeErrorKind::Interrupted) => Err(
+                match super::shared_inner::interrupt_resume(
+                    &mut *self.inner,
+                    definitions::Role::Sender,
+                    ReceiverAttachError::IncomingSourceIsNone,
+                )
+                .await
                 {
-                    Err(refusal.into())
-                } else {
-                    Err(match self.inner.detach_with_error(None).await {
-                        Ok(()) => ReceiverResumeErrorKind::Interrupted,
-                        Err(error) => ReceiverResumeErrorKind::InterruptedDetach(error),
-                    })
-                }
-            }
+                    Ok(Some(refusal)) => refusal.into(),
+                    Ok(None) => ReceiverResumeErrorKind::Interrupted,
+                    Err(error) => ReceiverResumeErrorKind::InterruptedDetach(error),
+                },
+            ),
             result => result,
         };
         match result {

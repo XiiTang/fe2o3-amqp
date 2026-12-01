@@ -1666,8 +1666,10 @@ interruption entry retains the interruption independently of that Detach result
 and exposes whether the native endpoint is suspended, closed or still needs
 cleanup. The native Session still owns the wire reply to a mapped peer close.
 On a declined Attach with a null terminus, the original operation can publish
-that refusal before consuming its correlated closing Detach. If the caller has
-already left, the admitted exchange can inspect the outstanding Attach within
-the same recovery allowance before deciding whether to send a nonclosing
-Detach. The interrupted Resume wire regression and the declined Attach wire
-regression exercise these two paths.
+that refusal before consuming its correlated closing Detach. An interrupted
+Resume sends its nonclosing Detach immediately, as upstream does, then checks
+the late Attach while awaiting the correlated Detach. If that Attach is a
+refusal, the Session keeps the peer's closing reply even when its own
+suspension crossed the null Attach. The Session regression exercises both
+wire admission orders. The interrupted Resume tests hold the valid Attach
+until the peer sees the suspension Detach.

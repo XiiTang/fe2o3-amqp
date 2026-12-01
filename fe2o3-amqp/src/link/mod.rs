@@ -66,6 +66,14 @@ pub mod target_archetype;
 pub(crate) mod unsettled_store;
 pub use unsettled_store::{UnsettledCapacityExceeded, UnsettledLimits};
 
+pub(crate) fn attach_declined(attach: &Attach, peer_role: &Role) -> bool {
+    &attach.role == peer_role
+        && match peer_role {
+            Role::Sender => attach.source.is_none(),
+            Role::Receiver => attach.target.is_none(),
+        }
+}
+
 /// Native custody after an attempted Resume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeEndpoint {

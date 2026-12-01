@@ -542,11 +542,7 @@ async fn declined_resume_attach_consumes_the_correlated_close_for_either_role() 
                         .detach()
                         .await
                         .unwrap()
-                        .resume_on_session_with_attach_grace(
-                            &session,
-                            stopped,
-                            std::future::pending(),
-                        )
+                        .resume_on_session_until(&session, stopped)
                         .await
                         .unwrap_err();
                     assert!(matches!(
@@ -565,11 +561,7 @@ async fn declined_resume_attach_consumes_the_correlated_close_for_either_role() 
                         .detach()
                         .await
                         .unwrap()
-                        .resume_on_session_with_attach_grace(
-                            &session,
-                            stopped,
-                            std::future::pending(),
-                        )
+                        .resume_on_session_until(&session, stopped)
                         .await
                         .unwrap_err();
                     assert!(matches!(
@@ -597,6 +589,11 @@ async fn declined_resume_attach_consumes_the_correlated_close_for_either_role() 
                 };
                 if interrupted {
                     interrupt.send(()).unwrap();
+                    let FrameBody::Detach(detach) = peer.read().await else {
+                        panic!("suspension starts before the answering Attach");
+                    };
+                    assert_eq!(detach.handle, attach.handle);
+                    assert!(!detach.closed);
                 }
                 if receiving {
                     attach.role = Role::Sender;

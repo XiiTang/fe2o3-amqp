@@ -10,7 +10,8 @@ use crate::{
 };
 
 use super::{
-    state::LinkState, DetachError, LinkExchangeError, LinkFrame, LinkRelay, SessionStopReason,
+    attach_declined, state::LinkState, DetachError, LinkExchangeError, LinkFrame, LinkRelay,
+    SessionStopReason,
 };
 
 pub(crate) trait LinkEndpointInner
@@ -130,24 +131,11 @@ where
                 self.send_detach(false, error).await?;
 
                 let remote_detach = recv_remote_detach(self).await?;
-                if remote_detach.closed {
-                    // AMQP 1.0 §2.6.6: the peer sent a closing detach while we
-                    // were sending a non-closing detach, so we must reattach
-                    // and then send a closing detach.
-                    reattach_then_close(self).await?;
-                    Err(DetachError::ClosedByRemote)
-                } else {
-                    self.link_mut().on_detach_reply(remote_detach)
-                }
+                finish_nonclosing_detach(self, remote_detach).await
             }
             LinkState::DetachSent => {
                 let remote_detach = recv_remote_detach(self).await?;
-                if remote_detach.closed {
-                    reattach_then_close(self).await?;
-                    Err(DetachError::ClosedByRemote)
-                } else {
-                    self.link_mut().on_detach_reply(remote_detach)
-                }
+                finish_nonclosing_detach(self, remote_detach).await
             }
             LinkState::Detached => Ok(()),
             LinkState::CloseSent => {
@@ -342,39 +330,53 @@ where
     }
 }
 
-/// An interruption can happen while the original Attach is on the wire.
-/// Inspect a declined Attach before sending a nonclosing Detach. The relay
-/// can then answer its peer-initiated close through the usual Session path.
-pub(super) async fn interrupted_attach_refusal<T>(
-    inner: &mut T,
-    grace: impl std::future::Future<Output = ()>,
-) -> Option<<T::Link as LinkAttach>::AttachError>
+async fn finish_nonclosing_detach<T>(inner: &mut T, detach: Detach) -> Result<(), DetachError>
 where
     T: LinkEndpointInner,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+{
+    if detach.closed {
+        // AMQP 1.0 §2.6.6 completes a crossed close by reattaching and closing.
+        reattach_then_close(inner).await?;
+        Err(DetachError::ClosedByRemote)
+    } else {
+        inner.link_mut().on_detach_reply(detach)
+    }
+}
+
+/// Start suspension immediately when interrupted. A late Attach is still
+/// correlated to this endpoint. A refusal leaves its closing Detach to the
+/// original owner and the Session relay.
+pub(super) async fn interrupt_resume<T>(
+    inner: &mut T,
+    peer_role: definitions::Role,
+    refusal: <T::Link as LinkAttach>::AttachError,
+) -> Result<Option<<T::Link as LinkAttach>::AttachError>, DetachError>
+where
+    T: LinkEndpointInner,
+    T::Link: LinkDetach<DetachError = DetachError>,
     <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
 {
     if !matches!(
         inner.link().local_state(),
         LinkState::AttachSent | LinkState::IncompleteAttachSent
     ) {
-        return None;
+        return inner.detach_with_error(None).await.map(|()| None);
     }
-    let frame = tokio::select! { biased;
-        () = grace => return None,
-        frame = inner.reader_mut().recv() => frame,
-    };
-    let Some(LinkFrame::Attach(attach)) = frame else {
-        return None;
-    };
-    use fe2o3_amqp_types::definitions::Role;
-    let declined = match attach.role {
-        Role::Sender => attach.source.is_none(),
-        Role::Receiver => attach.target.is_none(),
-    };
-    if declined {
-        return inner.link_mut().on_incoming_attach_for_close(attach).err();
+    inner.send_detach(false, None).await?;
+    loop {
+        match inner.reader_mut().recv().await {
+            Some(LinkFrame::Attach(attach)) if attach_declined(&attach, &peer_role) => {
+                return Ok(Some(refusal));
+            }
+            Some(LinkFrame::Detach(detach, _)) => {
+                return finish_nonclosing_detach(inner, detach).await.map(|()| None);
+            }
+            Some(_) => {}
+            None => return Err(detach_error_from_stop_reason(inner)),
+        }
     }
-    None
 }
 
 /// The Session already owns the reply to this peer-initiated exchange.

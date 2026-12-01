@@ -1029,6 +1029,10 @@ pub enum SenderResumeErrorKind {
     /// The caller interrupted the exchange; the endpoint remains owned.
     #[error("Resume interrupted")]
     Interrupted,
+
+    /// Resume was interrupted and its original Detach returned this result.
+    #[error("Resume interrupted during native Detach: {0}")]
+    InterruptedDetach(#[source] DetachError),
 }
 
 /// Sender encountered error with resumption
@@ -1075,6 +1079,10 @@ pub enum ReceiverResumeErrorKind {
     /// The caller interrupted the exchange; the endpoint remains owned.
     #[error("Resume interrupted")]
     Interrupted,
+
+    /// Resume was interrupted and its original Detach returned this result.
+    #[error("Resume interrupted during native Detach: {0}")]
+    InterruptedDetach(#[source] DetachError),
 }
 
 /// Receiver resumption error

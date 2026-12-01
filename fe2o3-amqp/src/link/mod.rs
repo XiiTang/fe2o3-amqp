@@ -66,6 +66,27 @@ pub mod target_archetype;
 pub(crate) mod unsettled_store;
 pub use unsettled_store::{UnsettledCapacityExceeded, UnsettledLimits};
 
+/// Native custody after an attempted Resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeEndpoint {
+    /// The link can still be resumed.
+    Suspended,
+    /// Native Detach proved the link was closed.
+    Closed,
+    /// The attachment still needs its original cleanup.
+    Unproved,
+}
+
+impl From<&LinkState> for ResumeEndpoint {
+    fn from(state: &LinkState) -> Self {
+        match state {
+            LinkState::Detached => Self::Suspended,
+            LinkState::Closed => Self::Closed,
+            _ => Self::Unproved,
+        }
+    }
+}
+
 /// Internal purpose of Attach validation; close-only never reconciles deliveries.
 pub(crate) enum AttachPurpose {
     Ordinary,

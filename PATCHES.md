@@ -1656,3 +1656,18 @@ and 513 wire bytes and proves the refused frame sends no bytes.
 and refusal of a large irreducible envelope. `required_close_keeps_a_bounded_wire_condition`
 and `a_sender_echo_can_settle_without_repeating_an_oversized_state` check the
 required wire replies.
+
+## Preserve the endpoint and Detach result of Resume
+
+Upstream v0.18.0 and v0.18.4 stop a timed Resume with a nonclosing Detach. A
+Detach error returns before the timeout can be reported. The returned wrapper
+can contain an endpoint that already completed a crossing close. The Boundless
+interruption entry retains the interruption independently of that Detach result
+and exposes whether the native endpoint is suspended, closed or still needs
+cleanup. The native Session still owns the wire reply to a mapped peer close.
+On a declined Attach with a null terminus, the original operation can publish
+that refusal before consuming its correlated closing Detach. If the caller has
+already left, the admitted exchange can inspect the outstanding Attach within
+the same recovery allowance before deciding whether to send a nonclosing
+Detach. The interrupted Resume wire regression and the declined Attach wire
+regression exercise these two paths.

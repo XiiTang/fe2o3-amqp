@@ -342,6 +342,57 @@ where
     }
 }
 
+/// An interruption can happen while the original Attach is on the wire.
+/// Inspect a declined Attach before sending a nonclosing Detach. The relay
+/// can then answer its peer-initiated close through the usual Session path.
+pub(super) async fn interrupted_attach_refusal<T>(
+    inner: &mut T,
+    grace: impl std::future::Future<Output = ()>,
+) -> Option<<T::Link as LinkAttach>::AttachError>
+where
+    T: LinkEndpointInner,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+{
+    if !matches!(
+        inner.link().local_state(),
+        LinkState::AttachSent | LinkState::IncompleteAttachSent
+    ) {
+        return None;
+    }
+    let frame = tokio::select! { biased;
+        () = grace => return None,
+        frame = inner.reader_mut().recv() => frame,
+    };
+    let Some(LinkFrame::Attach(attach)) = frame else {
+        return None;
+    };
+    use fe2o3_amqp_types::definitions::Role;
+    let declined = match attach.role {
+        Role::Sender => attach.source.is_none(),
+        Role::Receiver => attach.target.is_none(),
+    };
+    if declined {
+        return inner.link_mut().on_incoming_attach_for_close(attach).err();
+    }
+    None
+}
+
+/// The Session already owns the reply to this peer-initiated exchange.
+pub(super) async fn finish_refused_resume<T>(inner: &mut T) -> Result<(), DetachError>
+where
+    T: LinkEndpointInner,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+{
+    let detach = recv_remote_detach(inner).await?;
+    if !detach.closed {
+        // The remote Attach supplied no terminus. Suspension is unproved.
+        return Err(DetachError::IllegalState);
+    }
+    inner.link_mut().apply_remote_detach_outcome(detach)?;
+    Ok(())
+}
+
 /// Reallocate and validate an Attach without reconciling unsettled deliveries.
 async fn reattach_for_close<T>(inner: &mut T) -> Result<(), <T::Link as LinkAttach>::AttachError>
 where

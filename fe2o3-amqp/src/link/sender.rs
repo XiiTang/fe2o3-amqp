@@ -1211,9 +1211,22 @@ impl DetachedSender {
     /// An interrupted admitted Attach completes upstream's nonclosing Detach
     /// cleanup before custody returns; an already Detached link sends nothing.
     pub async fn resume_on_session_until<R>(
+        self,
+        session: &SessionHandle<R>,
+        interrupt: impl std::future::Future<Output = ()>,
+    ) -> Result<Sender, SenderResumeError> {
+        self.resume_on_session_with_attach_grace(session, interrupt, std::future::ready(()))
+            .await
+    }
+
+    /// A departed Resume can wait under its recovery allowance for an outstanding
+    /// Attach answer before choosing its Detach. A declined Attach transfers its
+    /// existing peer-initiated Detach duty back to the caller.
+    pub async fn resume_on_session_with_attach_grace<R>(
         mut self,
         session: &SessionHandle<R>,
         interrupt: impl std::future::Future<Output = ()>,
+        attach_grace: impl std::future::Future<Output = ()>,
     ) -> Result<Sender, SenderResumeError> {
         if let Err(error) = self.inner.link.unsettled.check() {
             return Err(SenderResumeError {
@@ -1273,8 +1286,17 @@ impl DetachedSender {
                 }
             }
             Err(SenderResumeErrorKind::Interrupted) => {
-                try_as_sender!(self, self.inner.detach_with_error(None).await);
-                Err(SenderResumeErrorKind::Interrupted)
+                if let Some(refusal) =
+                    super::shared_inner::interrupted_attach_refusal(&mut *self.inner, attach_grace)
+                        .await
+                {
+                    Err(refusal.into())
+                } else {
+                    Err(match self.inner.detach_with_error(None).await {
+                        Ok(()) => SenderResumeErrorKind::Interrupted,
+                        Err(error) => SenderResumeErrorKind::InterruptedDetach(error),
+                    })
+                }
             }
             Err(SenderResumeErrorKind::SendError(
                 refusal @ SendError::LinkStateError(
@@ -1295,6 +1317,18 @@ impl DetachedSender {
             }),
         }
     }
+
+    /// Reports the endpoint's native custody after a Resume refusal.
+    pub fn resume_endpoint(&self) -> super::ResumeEndpoint {
+        (&self.inner.link.local_state).into()
+    }
+
+    /// Consume the peer's closing Detach after it declined the mapped Attach.
+    /// The caller retains this attachment and bounds the original cleanup.
+    pub async fn finish_refused_resume(&mut self) -> Result<(), DetachError> {
+        super::shared_inner::finish_refused_resume(&mut *self.inner).await
+    }
+
     fn new(inner: SenderInner<SenderLink<Target>>) -> Self {
         Self {
             inner: Box::new(inner),

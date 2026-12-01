@@ -511,3 +511,128 @@ async fn a_sender_s_disposition_for_a_detached_link_leaves_the_handle_s_next_rec
 async fn interrupted_resume_consumes_the_late_attach_and_returns_resumable_custody() {
     interrupted_resume::run(None).await;
 }
+
+#[tokio::test]
+async fn declined_resume_attach_consumes_the_correlated_close_for_either_role() {
+    use fe2o3_amqp::link::{
+        ReceiverAttachError, ReceiverResumeErrorKind, ResumeEndpoint, SenderAttachError,
+        SenderResumeErrorKind,
+    };
+
+    for receiving in [false, true] {
+        for interrupted in [false, true] {
+            let (client_io, peer_io) = tokio::io::duplex(64 * 1024);
+            let (interrupt, cutoff) = oneshot::channel();
+            let (acknowledge, acknowledged) = oneshot::channel();
+            let client = async move {
+                let mut connection = Connection::builder()
+                    .container_id("client")
+                    .open_with_stream(client_io)
+                    .await
+                    .unwrap();
+                let mut session = Session::begin(&mut connection).await.unwrap();
+                let stopped = async {
+                    let _ = cutoff.await;
+                };
+                if receiving {
+                    let receiver = Receiver::attach(&mut session, "declined", "q")
+                        .await
+                        .unwrap();
+                    let refused = receiver
+                        .detach()
+                        .await
+                        .unwrap()
+                        .resume_on_session_with_attach_grace(
+                            &session,
+                            stopped,
+                            std::future::pending(),
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(
+                        refused.kind,
+                        ReceiverResumeErrorKind::AttachError(
+                            ReceiverAttachError::IncomingSourceIsNone
+                        )
+                    ));
+                    let mut returned = refused.detached_recver;
+                    assert_eq!(returned.resume_endpoint(), ResumeEndpoint::Unproved);
+                    returned.finish_refused_resume().await.unwrap();
+                    assert_eq!(returned.resume_endpoint(), ResumeEndpoint::Closed);
+                } else {
+                    let sender = Sender::attach(&mut session, "declined", "q").await.unwrap();
+                    let refused = sender
+                        .detach()
+                        .await
+                        .unwrap()
+                        .resume_on_session_with_attach_grace(
+                            &session,
+                            stopped,
+                            std::future::pending(),
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(
+                        refused.kind,
+                        SenderResumeErrorKind::AttachError(SenderAttachError::IncomingTargetIsNone)
+                    ));
+                    let mut returned = refused.detached_sender;
+                    assert_eq!(returned.resume_endpoint(), ResumeEndpoint::Unproved);
+                    returned.finish_refused_resume().await.unwrap();
+                    assert_eq!(returned.resume_endpoint(), ResumeEndpoint::Closed);
+                }
+                acknowledged.await.unwrap();
+                (connection, session)
+            };
+            let peer = async move {
+                let mut peer = Peer::open(peer_io, None, 8).await;
+                if receiving {
+                    peer.answer_receiver_attach(None).await;
+                } else {
+                    peer.answer_attach(None).await;
+                }
+                peer.answer_detach().await;
+                let FrameBody::Attach(mut attach) = peer.read().await else {
+                    panic!("expected Resume Attach")
+                };
+                if interrupted {
+                    interrupt.send(()).unwrap();
+                }
+                if receiving {
+                    attach.role = Role::Sender;
+                    attach.initial_delivery_count = Some(0);
+                    attach.source = None;
+                } else {
+                    attach.role = Role::Receiver;
+                    attach.initial_delivery_count = None;
+                    attach.target = None;
+                }
+                let handle = attach.handle.clone();
+                peer.write(0, &attach).await;
+                peer.write(
+                    0,
+                    &Detach {
+                        handle: handle.clone(),
+                        closed: true,
+                        error: None,
+                    },
+                )
+                .await;
+                let FrameBody::Detach(reply) = peer.read().await else {
+                    panic!("expected the correlated closing reply")
+                };
+                assert!(reply.closed);
+                assert_eq!(reply.handle, handle);
+                acknowledge.send(()).unwrap();
+                peer
+            };
+            let ((connection, session), _peer) =
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(client, peer)
+                })
+                .await
+                .unwrap();
+            stop_and_join(connection, session).await;
+        }
+    }
+}

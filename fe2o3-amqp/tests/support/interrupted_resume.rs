@@ -99,11 +99,13 @@ pub(super) async fn run(cap_constructors: Option<CapConstructors>) {
                     .unwrap_err()
                 };
                 let after = finish_cleanup(attempt, cap, cap_ready, cap_done).await;
+                let detached = match &after.kind {
+                    ReceiverResumeErrorKind::DetachError(error) if timed => Some(error),
+                    ReceiverResumeErrorKind::InterruptedDetach(error) if !timed => Some(error),
+                    _ => None,
+                };
                 if session_failure {
-                    assert!(matches!(
-                        after.kind,
-                        ReceiverResumeErrorKind::DetachError(DetachError::SessionStopped(_))
-                    ));
+                    assert!(matches!(detached, Some(DetachError::SessionStopped(_))));
                     assert!(after.detached_recver.check_unsettled().is_err());
                     resume_complete.await.unwrap();
                     assert!(matches!(
@@ -113,10 +115,7 @@ pub(super) async fn run(cap_constructors: Option<CapConstructors>) {
                     connection.stop_and_join().await.unwrap();
                     return;
                 } else if crossed && !peer_error {
-                    assert!(matches!(
-                        after.kind,
-                        ReceiverResumeErrorKind::DetachError(DetachError::ClosedByRemote)
-                    ));
+                    assert!(matches!(detached, Some(DetachError::ClosedByRemote)));
                     assert_eq!(retained.unwrap().body(), "old");
                     let closed = after.detached_recver.resume().await.unwrap_err();
                     assert!(matches!(
@@ -127,8 +126,8 @@ pub(super) async fn run(cap_constructors: Option<CapConstructors>) {
                     stop_and_join(connection, session).await;
                     return;
                 } else if peer_error {
-                    assert!(matches!(&after.kind,
-                        ReceiverResumeErrorKind::DetachError(DetachError::RemoteDetachedWithError(error))
+                    assert!(matches!(detached,
+                        Some(DetachError::RemoteDetachedWithError(error))
                         if error.condition == AmqpError::InternalError.into()));
                 } else if timed {
                     assert!(matches!(after.kind, ReceiverResumeErrorKind::Timeout));
@@ -180,11 +179,13 @@ pub(super) async fn run(cap_constructors: Option<CapConstructors>) {
                     .unwrap_err()
                 };
                 let after = finish_cleanup(attempt, cap, cap_ready, cap_done).await;
+                let detached = match &after.kind {
+                    SenderResumeErrorKind::DetachError(error) if timed => Some(error),
+                    SenderResumeErrorKind::InterruptedDetach(error) if !timed => Some(error),
+                    _ => None,
+                };
                 if session_failure {
-                    assert!(matches!(
-                        after.kind,
-                        SenderResumeErrorKind::DetachError(DetachError::SessionStopped(_))
-                    ));
+                    assert!(matches!(detached, Some(DetachError::SessionStopped(_))));
                     assert!(after.detached_sender.check_unsettled().is_err());
                     resume_complete.await.unwrap();
                     assert!(matches!(
@@ -194,10 +195,7 @@ pub(super) async fn run(cap_constructors: Option<CapConstructors>) {
                     connection.stop_and_join().await.unwrap();
                     return;
                 } else if crossed && !peer_error {
-                    assert!(matches!(
-                        after.kind,
-                        SenderResumeErrorKind::DetachError(DetachError::ClosedByRemote)
-                    ));
+                    assert!(matches!(detached, Some(DetachError::ClosedByRemote)));
                     assert!(
                         !matches!(
                             retained.unwrap().await,
@@ -211,8 +209,8 @@ pub(super) async fn run(cap_constructors: Option<CapConstructors>) {
                     stop_and_join(connection, session).await;
                     return;
                 } else if peer_error {
-                    assert!(matches!(&after.kind,
-                        SenderResumeErrorKind::DetachError(DetachError::RemoteDetachedWithError(error))
+                    assert!(matches!(detached,
+                        Some(DetachError::RemoteDetachedWithError(error))
                         if error.condition == AmqpError::InternalError.into()));
                 } else if timed {
                     assert!(matches!(after.kind, SenderResumeErrorKind::Timeout));

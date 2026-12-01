@@ -4154,7 +4154,7 @@ mod tests {
             identity: std::sync::Arc::new(()),
             attachment: crate::endpoint::AttachmentId::allocate(),
             delivery_id: id,
-            delivery_tag: DeliveryTag::from(tag),
+            delivery_tag: Arc::new(DeliveryTag::from(tag)),
             rcv_settle_mode: None,
             _sealed: Sealed {},
         }

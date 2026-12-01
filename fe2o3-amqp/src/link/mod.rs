@@ -832,15 +832,19 @@ impl LinkRelay<OutputAttachment> {
                 }) {
                     return Err(LinkRelayError::InvalidTransfer);
                 }
-                if !first
+                // A mismatched continuation ID belongs to the existing
+                // receiver parser's malformed-delivery path. It cannot prove
+                // settlement of either route.
+                let conflicting_id = !first
                     && transfer
                         .delivery_id
-                        .is_some_and(|id| Some(id) != *current_delivery_id)
-                {
-                    return Err(LinkRelayError::InvalidTransfer);
-                }
+                        .is_some_and(|id| Some(id) != *current_delivery_id);
                 let settled = transfer.settled.unwrap_or(false) || transfer.aborted;
-                let delivery_id = transfer.delivery_id.or(*current_delivery_id);
+                let delivery_id = if first {
+                    transfer.delivery_id
+                } else {
+                    *current_delivery_id
+                };
                 let tag = transfer
                     .delivery_tag
                     .clone()
@@ -848,7 +852,7 @@ impl LinkRelay<OutputAttachment> {
                 let mut change = None;
                 if let Some(tag) = &tag {
                     unsettled.check()?;
-                    if settled {
+                    if settled && !conflicting_id {
                         unsettled.remove(tag);
                         change = delivery_id.map(|id| RouteChange::Retire(id, tag.clone()));
                     } else if first {

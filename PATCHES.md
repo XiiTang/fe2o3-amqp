@@ -1597,7 +1597,9 @@ waiting for its peer's window. First-frame admission takes room before
 dispatch or changing the unsettled Store. The route follows the frame into the
 Session map. Incoming first Transfers reserve before relay enqueue. Abort and
 settling continuations resolve the active delivery's identity, including
-omitted ID and tag. Settlement and exact attachment retirement release routes.
+omitted ID and tag. A conflicting continuation ID leaves the original route
+live until the existing receiver parser handles the malformed delivery.
+Settlement and exact attachment retirement release routes.
 Disposition echoes share the range state and produce one frame at a time.
 
 Upstream assigns outbound delivery IDs when the Session forwards a frame.

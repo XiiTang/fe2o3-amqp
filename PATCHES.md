@@ -1673,3 +1673,15 @@ refusal, the Session keeps the peer's closing reply even when its own
 suspension crossed the null Attach. The Session regression exercises both
 wire admission orders. The interrupted Resume tests hold the valid Attach
 until the peer sees the suspension Detach.
+
+## Select the byte sink for the length-delimited codec
+
+Tokio-util 0.7.20 implements Encoder for Bytes and for byte slices. Both
+the AMQP and SASL writers emit Bytes, and itemless ready, flush and close
+calls now select that implementation explicitly. This is the same selection
+as fe2o3-amqp 0.18.4 at all six sites. Framing and settlement ownership
+follow the existing path.
+
+Regression selection uses tokio-util 0.7.20 and exercises both negotiated
+transport writers in engine_first_failure and clean_teardown, with the
+transport unit tests. Boundless resolves this version alongside russh-sftp.

@@ -459,8 +459,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
         let this = self.project();
-        this.framed_write
-            .poll_ready(cx) // Result<_, std::io::Error>
+        Sink::<Bytes>::poll_ready(this.framed_write, cx) // Result<_, std::io::Error>
             .map_err(Into::into)
     }
 
@@ -497,8 +496,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
         let this = self.project();
-        this.framed_write
-            .poll_flush(cx) // Result<_, std::io::Error>
+        Sink::<Bytes>::poll_flush(this.framed_write, cx) // Result<_, std::io::Error>
             .map_err(Into::into)
     }
 
@@ -507,8 +505,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
         let this = self.project();
-        this.framed_write
-            .poll_close(cx) // Result<_, std::io::Error>
+        Sink::<Bytes>::poll_close(this.framed_write, cx) // Result<_, std::io::Error>
             .map_err(Into::into)
     }
 }
@@ -622,7 +619,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         let this = self.project();
-        this.framed_write.poll_ready(cx).map_err(Into::into)
+        Sink::<Bytes>::poll_ready(this.framed_write, cx).map_err(Into::into)
     }
 
     // #[instrument(skip_all)]
@@ -645,7 +642,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         let this = self.project();
-        this.framed_write.poll_flush(cx).map_err(Into::into)
+        Sink::<Bytes>::poll_flush(this.framed_write, cx).map_err(Into::into)
     }
 
     fn poll_close(
@@ -653,7 +650,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         let this = self.project();
-        this.framed_write.poll_close(cx).map_err(Into::into)
+        Sink::<Bytes>::poll_close(this.framed_write, cx).map_err(Into::into)
     }
 }
 

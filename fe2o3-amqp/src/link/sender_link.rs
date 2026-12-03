@@ -176,11 +176,7 @@ where
         let first_room = room(measure(&transfer)?, true)?;
         transfer.delivery_id = delivery_id;
         let mut continuation = transfer.clone();
-        continuation.delivery_id = None;
-        continuation.delivery_tag = None;
-        continuation.message_format = None;
-        continuation.settled = None;
-        continuation.rcv_settle_mode = None;
+        clear_continuation_fields(&mut continuation);
         let continuation_room = room(measure(&continuation)?, true)?;
         let first_payload = payload.split_to(first_room);
         Ok((

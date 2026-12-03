@@ -37,6 +37,14 @@ pub(crate) enum LinkFrame {
     Acquisition(TransactionId),
 }
 
+pub(crate) fn clear_continuation_fields(transfer: &mut Transfer) {
+    transfer.delivery_id = None;
+    transfer.delivery_tag = None;
+    transfer.message_format = None;
+    transfer.settled = None;
+    transfer.rcv_settle_mode = None;
+}
+
 impl std::fmt::Debug for LinkFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

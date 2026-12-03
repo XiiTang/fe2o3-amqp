@@ -8,7 +8,7 @@ use tokio::sync::{mpsc::Sender, oneshot};
 
 use crate::{
     connection::AllocSessionError,
-    endpoint::{InputHandle, OutgoingChannel, OutputHandle},
+    endpoint::{InputHandle, OutgoingChannel, OutputAttachment},
     link::LinkRelay,
     session::{error::AllocLinkError, frame::SessionIncomingItem},
 };
@@ -27,7 +27,7 @@ pub(crate) enum ConnectionControl {
     Close(Option<definitions::Error>),
     AllocateSession {
         tx: Sender<SessionIncomingItem>,
-        responder: oneshot::Sender<Result<OutgoingChannel, AllocSessionError>>,
+        responder: crate::completion::Sender<Result<OutgoingChannel, AllocSessionError>>,
     },
     DeallocateSession(OutgoingChannel),
 }
@@ -51,32 +51,33 @@ pub(crate) enum SessionControl {
     AllocateLink {
         link_name: String,
         link_relay: LinkRelay<()>,
-        responder: oneshot::Sender<Result<OutputHandle, AllocLinkError>>,
+        responder: crate::completion::Sender<Result<OutputAttachment, AllocLinkError>>,
     },
     AllocateIncomingLink {
         link_name: String,
         link_relay: LinkRelay<()>,
         input_handle: InputHandle,
-        responder: oneshot::Sender<Result<OutputHandle, AllocLinkError>>,
+        responder: crate::completion::Sender<Result<OutputAttachment, AllocLinkError>>,
     },
-    DeallocateLink(OutputHandle),
+    DeallocateLink(OutputAttachment),
     Disposition(Disposition),
     CloseConnectionWithError((ConnectionError, Option<String>)),
+    GetIncomingWindow(oneshot::Sender<u32>),
 
     // Transaction related controls
     #[cfg(feature = "transaction")]
     AllocateTransactionId {
-        resp: oneshot::Sender<Result<TransactionId, AllocTxnIdError>>,
+        resp: crate::completion::Sender<Result<TransactionId, AllocTxnIdError>>,
     },
     #[cfg(feature = "transaction")]
     CommitTransaction {
         txn_id: TransactionId,
-        resp: oneshot::Sender<Result<Accepted, TransactionError>>,
+        resp: crate::completion::Sender<Result<Accepted, TransactionError>>,
     },
     #[cfg(feature = "transaction")]
     RollbackTransaction {
         txn_id: TransactionId,
-        resp: oneshot::Sender<Result<Accepted, TransactionError>>,
+        resp: crate::completion::Sender<Result<Accepted, TransactionError>>,
     },
     #[cfg(feature = "transaction")]
     AbortTransaction(TransactionId),
@@ -100,6 +101,7 @@ impl std::fmt::Display for SessionControl {
             SessionControl::DeallocateLink(name) => write!(f, "DeallocateLink({:?})", name),
             SessionControl::Disposition(_) => write!(f, "Disposition"),
             SessionControl::CloseConnectionWithError(_) => write!(f, "CloseConnectionWithError"),
+            SessionControl::GetIncomingWindow(_) => write!(f, "GetIncomingWindow"),
 
             #[cfg(feature = "transaction")]
             SessionControl::AllocateTransactionId { .. } => write!(f, "AllocateTransactionId"),

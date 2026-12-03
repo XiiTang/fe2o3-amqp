@@ -8,6 +8,20 @@ use fe2o3_amqp_types::transaction::Coordinator;
 
 use super::{delivery::DeliveryInfo, receiver::DetachedReceiver, sender::DetachedSender};
 
+/// The phase that prevented an exact end exchange from completing.
+#[derive(Debug, thiserror::Error)]
+pub enum LinkExchangeError<A, E> {
+    /// The close-only Attach failed; the original role-specific error is retained.
+    #[error("close-only Attach failed")]
+    Attach(#[source] A),
+    /// The Detach exchange failed.
+    #[error("Detach exchange failed")]
+    Detach(#[source] DetachError),
+    /// Correlation could not be armed before reattachment.
+    #[error("reattach correlation failed")]
+    Correlation(#[source] E),
+}
+
 /// Why the link's session (or its connection) stopped before the link was
 /// detached or closed. From a link's perspective, a parent stopping earlier
 /// is always an error for the link's operations; the variants here describe
@@ -18,6 +32,15 @@ use super::{delivery::DeliveryInfo, receiver::DetachedReceiver, sender::Detached
 /// the connection's own stop reason (see [`ConnectionStopReason`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionStopReason {
+    /// The owner stopped local processing without an End exchange.
+    Stopped,
+    /// Retained state could not represent an admitted delivery/update.
+    UnsettledCapacityExceeded(super::UnsettledCapacityExceeded),
+    /// The Session could not admit an incoming delivery route.
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
     /// The session ended cleanly (locally)
     Ended,
     /// We ended the session with this error
@@ -94,6 +117,12 @@ impl ErrorRecovery {
 /// Error associated with detaching
 #[derive(Debug, thiserror::Error)]
 pub enum DetachError {
+    /// The outbound control cannot fit the peer's frame ceiling.
+    #[error(transparent)]
+    ControlFrameTooLarge(#[from] crate::frames::amqp::FrameSizeExceeded),
+    /// The configured unsettled retention bound ended this native owner.
+    #[error(transparent)]
+    UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
     /// ILlegal link state
     #[error("Illegal local state")]
     IllegalState,
@@ -139,9 +168,11 @@ impl DetachError {
             Self::RemoteDetachedWithError(_) | Self::DetachedByRemote => {
                 ErrorRecovery::ReattachLink
             }
-            Self::ClosedByRemote | Self::RemoteClosedWithError(_) | Self::IllegalState => {
-                ErrorRecovery::NewLink
-            }
+            Self::ControlFrameTooLarge(_)
+            | Self::UnsettledCapacityExceeded(_)
+            | Self::ClosedByRemote
+            | Self::RemoteClosedWithError(_)
+            | Self::IllegalState => ErrorRecovery::NewLink,
         }
     }
 }
@@ -201,6 +232,15 @@ impl From<ApplyRemoteDetachError> for LinkStateError {
 /// Errors associated with attaching a link as sender
 #[derive(Debug, thiserror::Error)]
 pub enum SenderAttachError {
+    /// The outbound control cannot fit the peer's frame ceiling.
+    #[error(transparent)]
+    ControlFrameTooLarge(#[from] crate::frames::amqp::FrameSizeExceeded),
+    /// The configured unsettled retention bound ended this native owner.
+    #[error(transparent)]
+    UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
+    /// The declared session window cannot fit the native queue address space.
+    #[error("Session window exceeds native queue capacity")]
+    NativeBufferTooLarge,
     /// The session (or its connection) stopped before the attach completed
     #[error("The session stopped before the link was attached: {:?}", .0)]
     SessionStopped(SessionStopReason),
@@ -328,8 +368,8 @@ pub enum SendError {
     #[error("A non-terminal delivery state is received when an outcome is expected")]
     NonTerminalDeliveryState,
 
-    /// Transactional state found on non-transactional delivery
-    #[error("Transactional state found on non-transactional delivery")]
+    /// Settlement omitted an outcome or supplied a state incompatible with this send.
+    #[error("Delivery did not provide a valid outcome for this send")]
     IllegalDeliveryState,
 
     /// The encoded message is larger than the maximum message size
@@ -374,28 +414,6 @@ impl SendError {
     }
 }
 
-cfg_transaction! {
-    /// Error with the sender trying consume link credit
-    ///
-    /// This is only used in
-    #[derive(Debug, thiserror::Error)]
-    pub(crate) enum SenderTryConsumeError {
-        /// The sender is unable to acquire lock to inner state
-        #[error("Try lock error")]
-        TryLockError,
-
-        /// There is not enough link credit
-        #[error("Insufficient link credit")]
-        InsufficientCredit,
-    }
-
-    impl From<tokio::sync::TryLockError> for SenderTryConsumeError {
-        fn from(_: tokio::sync::TryLockError) -> Self {
-            Self::TryLockError
-        }
-    }
-}
-
 /// The desired filter(s) on the receiver is not supported by the remote peer
 #[derive(Debug)]
 pub struct DesiredFilterNotSupported {
@@ -418,6 +436,15 @@ impl std::error::Error for DesiredFilterNotSupported {}
 /// Errors associated with attaching a link as receiver
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiverAttachError {
+    /// The outbound control cannot fit the peer's frame ceiling.
+    #[error(transparent)]
+    ControlFrameTooLarge(#[from] crate::frames::amqp::FrameSizeExceeded),
+    /// The configured unsettled retention bound ended this native owner.
+    #[error(transparent)]
+    UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
+    /// The declared session window cannot fit the native queue address space.
+    #[error("Session window exceeds native queue capacity")]
+    NativeBufferTooLarge,
     /// The session (or its connection) stopped before the attach completed
     #[error("The session stopped before the link was attached: {:?}", .0)]
     SessionStopped(SessionStopReason),
@@ -490,6 +517,7 @@ impl From<AllocLinkError> for ReceiverAttachError {
     fn from(value: AllocLinkError) -> Self {
         match value {
             AllocLinkError::SessionNotMapped => Self::SessionNotMapped,
+            AllocLinkError::NativeBufferTooLarge => Self::NativeBufferTooLarge,
             AllocLinkError::SessionStopped(reason) => Self::SessionStopped(reason),
             AllocLinkError::DuplicatedLinkName => Self::DuplicatedLinkName,
         }
@@ -501,6 +529,10 @@ impl<'a> TryFrom<&'a ReceiverAttachError> for definitions::Error {
 
     fn try_from(value: &'a ReceiverAttachError) -> Result<Self, Self::Error> {
         let condition: ErrorCondition = match value {
+            ReceiverAttachError::ControlFrameTooLarge(_)
+            | ReceiverAttachError::UnsettledCapacityExceeded(_) => {
+                AmqpError::ResourceLimitExceeded.into()
+            }
             ReceiverAttachError::SessionStopped(_) => AmqpError::IllegalState.into(),
             ReceiverAttachError::DuplicatedLinkName => SessionError::HandleInUse.into(),
             ReceiverAttachError::IllegalState => AmqpError::IllegalState.into(),
@@ -528,6 +560,7 @@ impl From<AllocLinkError> for SenderAttachError {
     fn from(value: AllocLinkError) -> Self {
         match value {
             AllocLinkError::SessionNotMapped => Self::SessionNotMapped,
+            AllocLinkError::NativeBufferTooLarge => Self::NativeBufferTooLarge,
             AllocLinkError::SessionStopped(reason) => Self::SessionStopped(reason),
             AllocLinkError::DuplicatedLinkName => Self::DuplicatedLinkName,
         }
@@ -540,6 +573,10 @@ impl TryFrom<DetachError> for SenderAttachError {
     #[allow(deprecated)]
     fn try_from(value: DetachError) -> Result<Self, Self::Error> {
         match value {
+            DetachError::ControlFrameTooLarge(size) => Ok(Self::ControlFrameTooLarge(size)),
+            DetachError::UnsettledCapacityExceeded(error) => {
+                Ok(SenderAttachError::UnsettledCapacityExceeded(error))
+            }
             DetachError::IllegalState => Ok(Self::IllegalState),
             DetachError::SessionStopped(reason) => Ok(Self::SessionStopped(reason)),
             DetachError::RemoteDetachedWithError(error)
@@ -559,6 +596,10 @@ impl TryFrom<DetachError> for ReceiverAttachError {
     #[allow(deprecated)]
     fn try_from(value: DetachError) -> Result<Self, Self::Error> {
         match value {
+            DetachError::ControlFrameTooLarge(size) => Ok(Self::ControlFrameTooLarge(size)),
+            DetachError::UnsettledCapacityExceeded(error) => {
+                Ok(ReceiverAttachError::UnsettledCapacityExceeded(error))
+            }
             DetachError::IllegalState => Ok(Self::IllegalState),
             DetachError::SessionStopped(reason) => Ok(Self::SessionStopped(reason)),
             DetachError::RemoteDetachedWithError(error)
@@ -577,6 +618,10 @@ impl<'a> TryFrom<&'a SenderAttachError> for definitions::Error {
 
     fn try_from(value: &'a SenderAttachError) -> Result<Self, Self::Error> {
         let condition: ErrorCondition = match value {
+            SenderAttachError::ControlFrameTooLarge(_)
+            | SenderAttachError::UnsettledCapacityExceeded(_) => {
+                AmqpError::ResourceLimitExceeded.into()
+            }
             SenderAttachError::SessionStopped(_) => AmqpError::IllegalState.into(),
             SenderAttachError::DuplicatedLinkName => SessionError::HandleInUse.into(),
             SenderAttachError::IllegalState => AmqpError::IllegalState.into(),
@@ -606,6 +651,23 @@ impl<'a> TryFrom<&'a SenderAttachError> for definitions::Error {
 /// Errors associated with link state
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum LinkStateError {
+    /// The configured unsettled retention bound ended this native owner.
+    #[error(transparent)]
+    UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
+    /// This Session has used all of its delivery correlation slots.
+    #[error("Session delivery route limit of {maximum} reached")]
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
+    /// The performative cannot fit within the selected frame limit.
+    #[error("Performative requires a frame of at least {observed} bytes (maximum {maximum})")]
+    FrameSizeExceeded {
+        /// The effective outbound maximum, including the frame header.
+        maximum: usize,
+        /// The minimum frame size required to make progress.
+        observed: usize,
+    },
     /// ILlegal link state
     #[error("Illegal local state")]
     IllegalState,
@@ -640,6 +702,13 @@ impl From<DetachError> for LinkStateError {
     #[allow(deprecated)]
     fn from(value: DetachError) -> Self {
         match value {
+            DetachError::ControlFrameTooLarge(size) => Self::FrameSizeExceeded {
+                maximum: size.maximum,
+                observed: size.observed,
+            },
+            DetachError::UnsettledCapacityExceeded(error) => {
+                LinkStateError::UnsettledCapacityExceeded(error)
+            }
             DetachError::IllegalState => Self::IllegalState,
             DetachError::SessionStopped(reason) => Self::SessionStopped(reason),
             DetachError::RemoteDetachedWithError(error) => Self::RemoteDetachedWithError(error),
@@ -656,7 +725,11 @@ impl LinkStateError {
         match self {
             Self::RemoteDetached | Self::RemoteDetachedWithError(_) => ErrorRecovery::ReattachLink,
             Self::SessionStopped(reason) => session_stop_recovery(reason),
-            Self::RemoteClosed
+            Self::FrameSizeExceeded { .. } | Self::DeliveryRouteLimit { .. } => {
+                ErrorRecovery::UseLink
+            }
+            Self::UnsettledCapacityExceeded(_)
+            | Self::RemoteClosed
             | Self::RemoteClosedWithError(_)
             | Self::IllegalState
             | Self::ExpectImmediateDetach => ErrorRecovery::NewLink,
@@ -667,10 +740,19 @@ impl LinkStateError {
 /// Errors associated with receiving a transfer
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReceiverTransferError {
+    /// The configured unsettled retention bound ended this native owner.
+    #[error(transparent)]
+    UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
     /// ILlegal link state
     #[error("Illegal local state")]
     IllegalState,
 
+    /// Incoming message data exceeded the receive budget.
+    #[error("Incoming message exceeds its materialization bound")]
+    MessageSizeExceeded,
+    /// The encoded sections or explicit recovery point are invalid.
+    #[error("Invalid message encoding or retained recovery position: {0}")]
+    InvalidMessageEncoding(serde_amqp::Error),
     /// The peer sent more message transfers than currently allowed on the link.
     #[error("The peer sent more message transfers than currently allowed on the link")]
     TransferLimitExceeded,
@@ -722,6 +804,12 @@ pub enum RecvError {
     #[error("Local error: {:?}", .0)]
     LinkStateError(LinkStateError),
 
+    /// Incoming message data exceeded the receive budget.
+    #[error("Incoming message exceeds its materialization bound")]
+    MaterializationBoundExceeded,
+    /// The encoded sections or explicit recovery point are invalid.
+    #[error("Invalid message encoding or retained recovery position: {0}")]
+    InvalidMessageEncoding(serde_amqp::Error),
     /// The peer sent more message transfers than currently allowed on the link.
     #[error("The peer sent more message transfers than currently allowed on the link")]
     TransferLimitExceeded,
@@ -750,7 +838,7 @@ pub enum RecvError {
     /// A delivery larger than the negotiated `max_message_size` of the link
     /// was received. The link is detached with the
     /// `amqp:link:message-size-exceeded` error condition (AMQP 1.0 §2.6.5) and
-    /// can only be restored by resuming it.
+    /// must be replaced with a new link.
     #[error(transparent)]
     MessageSizeExceeded(MessageSizeExceeded),
 
@@ -762,6 +850,13 @@ pub enum RecvError {
 impl From<ReceiverTransferError> for RecvError {
     fn from(value: ReceiverTransferError) -> Self {
         match value {
+            ReceiverTransferError::UnsettledCapacityExceeded(error) => {
+                LinkStateError::UnsettledCapacityExceeded(error).into()
+            }
+            ReceiverTransferError::MessageSizeExceeded => RecvError::MaterializationBoundExceeded,
+            ReceiverTransferError::InvalidMessageEncoding(error) => {
+                RecvError::InvalidMessageEncoding(error)
+            }
             ReceiverTransferError::TransferLimitExceeded => RecvError::TransferLimitExceeded,
             ReceiverTransferError::DeliveryIdIsNone => RecvError::DeliveryIdIsNone,
             ReceiverTransferError::DeliveryTagIsNone => RecvError::DeliveryTagIsNone,
@@ -784,6 +879,9 @@ impl RecvError {
     pub fn recovery(&self) -> ErrorRecovery {
         match self {
             Self::LinkStateError(error) => error.recovery(),
+            Self::MaterializationBoundExceeded | Self::InvalidMessageEncoding(_) => {
+                ErrorRecovery::ReconnectConnection
+            }
             Self::TransferLimitExceeded
             | Self::MessageDecode(_)
             | Self::IllegalRcvSettleModeInTransfer => ErrorRecovery::UseLink,
@@ -805,6 +903,12 @@ pub type FlowError = IllegalLinkStateError;
 /// Errors associated with sending/handling Disposition
 #[derive(Debug, thiserror::Error)]
 pub enum IllegalLinkStateError {
+    /// The outbound control cannot fit the peer's frame ceiling.
+    #[error(transparent)]
+    ControlFrameTooLarge(#[from] crate::frames::amqp::FrameSizeExceeded),
+    /// The configured unsettled retention bound ended this native owner.
+    #[error(transparent)]
+    UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
     /// ILlegal link state
     #[error("Illegal local state")]
     IllegalState,
@@ -819,6 +923,13 @@ pub(crate) type SendAttachErrorKind = IllegalLinkStateError;
 impl From<IllegalLinkStateError> for LinkStateError {
     fn from(value: IllegalLinkStateError) -> Self {
         match value {
+            IllegalLinkStateError::ControlFrameTooLarge(size) => Self::FrameSizeExceeded {
+                maximum: size.maximum,
+                observed: size.observed,
+            },
+            IllegalLinkStateError::UnsettledCapacityExceeded(error) => {
+                LinkStateError::UnsettledCapacityExceeded(error)
+            }
             IllegalLinkStateError::IllegalState => LinkStateError::IllegalState,
             IllegalLinkStateError::SessionStopped(reason) => LinkStateError::SessionStopped(reason),
         }
@@ -828,6 +939,10 @@ impl From<IllegalLinkStateError> for LinkStateError {
 impl From<IllegalLinkStateError> for ReceiverAttachError {
     fn from(value: IllegalLinkStateError) -> Self {
         match value {
+            IllegalLinkStateError::ControlFrameTooLarge(size) => Self::ControlFrameTooLarge(size),
+            IllegalLinkStateError::UnsettledCapacityExceeded(error) => {
+                ReceiverAttachError::UnsettledCapacityExceeded(error)
+            }
             IllegalLinkStateError::IllegalState => ReceiverAttachError::IllegalState,
             IllegalLinkStateError::SessionStopped(reason) => {
                 ReceiverAttachError::SessionStopped(reason)
@@ -839,6 +954,10 @@ impl From<IllegalLinkStateError> for ReceiverAttachError {
 impl From<IllegalLinkStateError> for SenderAttachError {
     fn from(value: IllegalLinkStateError) -> Self {
         match value {
+            IllegalLinkStateError::ControlFrameTooLarge(size) => Self::ControlFrameTooLarge(size),
+            IllegalLinkStateError::UnsettledCapacityExceeded(error) => {
+                SenderAttachError::UnsettledCapacityExceeded(error)
+            }
             IllegalLinkStateError::IllegalState => SenderAttachError::IllegalState,
             IllegalLinkStateError::SessionStopped(reason) => {
                 SenderAttachError::SessionStopped(reason)
@@ -849,18 +968,17 @@ impl From<IllegalLinkStateError> for SenderAttachError {
 
 impl From<IllegalLinkStateError> for SendError {
     fn from(value: IllegalLinkStateError) -> Self {
-        match value {
-            IllegalLinkStateError::IllegalState => LinkStateError::IllegalState.into(),
-            IllegalLinkStateError::SessionStopped(reason) => {
-                LinkStateError::SessionStopped(reason).into()
-            }
-        }
+        LinkStateError::from(value).into()
     }
 }
 
 impl From<IllegalLinkStateError> for DetachError {
     fn from(value: IllegalLinkStateError) -> Self {
         match value {
+            IllegalLinkStateError::ControlFrameTooLarge(size) => Self::ControlFrameTooLarge(size),
+            IllegalLinkStateError::UnsettledCapacityExceeded(error) => {
+                DetachError::UnsettledCapacityExceeded(error)
+            }
             IllegalLinkStateError::IllegalState => Self::IllegalState,
             IllegalLinkStateError::SessionStopped(reason) => Self::SessionStopped(reason),
         }
@@ -879,6 +997,10 @@ where
 /// Errors associated with resuming a sender link endpoint
 #[derive(Debug, thiserror::Error)]
 pub enum SenderResumeErrorKind {
+    /// Attach exceeded the destination ceiling before dispatch. The original suspension is retained.
+    #[error(transparent)]
+    AttachTooLargeBeforeDispatch(crate::frames::amqp::FrameSizeExceeded),
+
     /// Sender attach error
     #[error(transparent)]
     AttachError(#[from] SenderAttachError),
@@ -887,6 +1009,15 @@ pub enum SenderResumeErrorKind {
     #[error(transparent)]
     SendError(#[from] SendError),
 
+    /// A resumed delivery was refused before its first Transfer, after Attach.
+    #[error("{refusal}")]
+    SendRefused {
+        /// The original delivery's pre-dispatch failure.
+        refusal: SendError,
+        /// The result of trying the required nonclosing Detach, if it failed.
+        detach: Option<DetachError>,
+    },
+
     /// Detach/suspend error
     #[error(transparent)]
     DetachError(#[from] DetachError),
@@ -894,6 +1025,14 @@ pub enum SenderResumeErrorKind {
     /// Resume timed out
     #[error("Resume timed out")]
     Timeout,
+
+    /// The caller interrupted the exchange; the endpoint remains owned.
+    #[error("Resume interrupted")]
+    Interrupted,
+
+    /// Resume was interrupted and its original Detach returned this result.
+    #[error("Resume interrupted during native Detach: {0}")]
+    InterruptedDetach(#[source] DetachError),
 }
 
 /// Sender encountered error with resumption
@@ -917,6 +1056,10 @@ impl std::error::Error for SenderResumeError {}
 /// Error kind of receiver resumption
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiverResumeErrorKind {
+    /// Attach exceeded the destination ceiling before dispatch. The original suspension is retained.
+    #[error(transparent)]
+    AttachTooLargeBeforeDispatch(crate::frames::amqp::FrameSizeExceeded),
+
     /// Error with exchanging the attach frame
     #[error(transparent)]
     AttachError(#[from] ReceiverAttachError),
@@ -932,6 +1075,14 @@ pub enum ReceiverResumeErrorKind {
     /// Resume timed out
     #[error("Resume timed out")]
     Timeout,
+
+    /// The caller interrupted the exchange; the endpoint remains owned.
+    #[error("Resume interrupted")]
+    Interrupted,
+
+    /// Resume was interrupted and its original Detach returned this result.
+    #[error("Resume interrupted during native Detach: {0}")]
+    InterruptedDetach(#[source] DetachError),
 }
 
 /// Receiver resumption error
@@ -955,6 +1106,16 @@ impl std::error::Error for ReceiverResumeError {}
 /// Error with link relay
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LinkRelayError {
+    #[error("Session delivery route limit of {maximum} reached")]
+    DeliveryRouteLimit {
+        /// Configured maximum retained routes.
+        maximum: usize,
+    },
+    /// The configured unsettled retention bound ended this native owner.
+    #[error(transparent)]
+    UnsettledCapacityExceeded(#[from] super::UnsettledCapacityExceeded),
+    #[error("Invalid or duplicate transfer identity")]
+    InvalidTransfer,
     /// Link is not attached
     #[error("Link is not attached")]
     UnattachedHandle,
@@ -967,6 +1128,13 @@ pub(crate) enum LinkRelayError {
 impl From<LinkRelayError> for definitions::Error {
     fn from(error: LinkRelayError) -> Self {
         match error {
+            LinkRelayError::DeliveryRouteLimit { .. }
+            | LinkRelayError::UnsettledCapacityExceeded(_) => {
+                definitions::Error::new(AmqpError::ResourceLimitExceeded, None, None)
+            }
+            LinkRelayError::InvalidTransfer => {
+                definitions::Error::new(AmqpError::InvalidField, None, None)
+            }
             LinkRelayError::UnattachedHandle => definitions::Error {
                 condition: SessionError::UnattachedHandle.into(),
                 description: None,
@@ -1018,8 +1186,10 @@ mod tests {
 
     fn message_decode_error() -> MessageDecodeError {
         let info = DeliveryInfo {
+            attachment: crate::endpoint::AttachmentId::allocate(),
+            identity: std::sync::Arc::new(()),
             delivery_id: 0,
-            delivery_tag: DeliveryTag::from(vec![0x01]),
+            delivery_tag: std::sync::Arc::new(DeliveryTag::from(vec![0x01])),
             rcv_settle_mode: None,
             _sealed: Sealed {},
         };
@@ -1190,5 +1360,16 @@ mod tests {
 
         assert!(ErrorRecovery::NewLink.requires_new_link());
         assert!(!ErrorRecovery::NewLink.link_is_usable());
+    }
+    #[test]
+    fn shared_materialization_failures_do_not_claim_a_completed_local_link_close() {
+        assert_eq!(
+            RecvError::MaterializationBoundExceeded.recovery(),
+            ErrorRecovery::ReconnectConnection
+        );
+        assert_eq!(
+            RecvError::InvalidMessageEncoding(serde_amqp::Error::InvalidValue).recovery(),
+            ErrorRecovery::ReconnectConnection
+        );
     }
 }

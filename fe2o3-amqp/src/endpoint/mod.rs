@@ -25,7 +25,6 @@ use fe2o3_amqp_types::{
     performatives::Flow,
     primitives::{Boolean, Uint},
 };
-use tokio::sync::oneshot;
 
 use crate::link::LinkStateError;
 
@@ -85,6 +84,45 @@ impl From<Handle> for OutputHandle {
 impl From<OutputHandle> for Handle {
     fn from(handle: OutputHandle) -> Self {
         Self(handle.0)
+    }
+}
+
+/// One attachment of a link to an output handle. Every allocation, and every
+/// reallocation for a resume on the same or another session, takes an
+/// identity no attachment in the process had before, so a frame made for one
+/// attachment is never taken for a later one that reuses its handle number.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct AttachmentId(u64);
+
+impl AttachmentId {
+    /// A new identity; only a session allocating an output handle takes one.
+    pub(crate) fn allocate() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// A link's output handle together with the attachment it was allocated for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OutputAttachment {
+    pub handle: OutputHandle,
+    pub id: AttachmentId,
+}
+
+#[cfg(test)]
+impl OutputAttachment {
+    /// A new attachment of output handle `handle`.
+    pub(crate) fn for_tests(handle: u32) -> Self {
+        Self {
+            handle: OutputHandle(handle),
+            id: AttachmentId::allocate(),
+        }
+    }
+}
+
+impl From<OutputAttachment> for Handle {
+    fn from(attachment: OutputAttachment) -> Self {
+        attachment.handle.into()
     }
 }
 
@@ -149,6 +187,6 @@ pub(crate) enum Settlement {
     Settled(DeliveryTag),
     Unsettled {
         delivery_tag: DeliveryTag,
-        outcome: oneshot::Receiver<Result<Option<DeliveryState>, LinkStateError>>,
+        outcome: crate::completion::Receiver<Result<Option<DeliveryState>, LinkStateError>>,
     },
 }

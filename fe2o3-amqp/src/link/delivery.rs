@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, OnceLock},
     task::Poll,
 };
-use tokio::sync::oneshot::{self, error::RecvError};
+use tokio::sync::oneshot::error::RecvError;
 
 use crate::{
     endpoint::Settlement,
@@ -26,11 +26,13 @@ use super::{LinkStateError, SendError, SessionStopReason};
 /// Delivery information that is needed for disposing a message
 #[derive(Clone)]
 pub struct DeliveryInfo {
+    pub(crate) identity: std::sync::Arc<()>,
+    pub(crate) attachment: crate::endpoint::AttachmentId,
     /// Delivery ID carried by the transfer frame
     pub(crate) delivery_id: DeliveryNumber,
 
     /// Delivery Tag carried by the transfer frame
-    pub(crate) delivery_tag: DeliveryTag,
+    pub(crate) delivery_tag: std::sync::Arc<DeliveryTag>,
 
     /// Receiver settle mode that is carried by the transfer frame
     pub(crate) rcv_settle_mode: Option<ReceiverSettleMode>,
@@ -39,6 +41,12 @@ pub struct DeliveryInfo {
 }
 
 impl DeliveryInfo {
+    /// Exact native receipt binding, including the physical delivery generation.
+    pub fn same_delivery(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.identity, &other.identity)
+            && self.delivery_id == other.delivery_id
+            && self.delivery_tag == other.delivery_tag
+    }
     /// Get the delivery ID carried by the transfer frame
     pub fn delivery_id(&self) -> DeliveryNumber {
         self.delivery_id
@@ -71,6 +79,8 @@ impl<T> From<Delivery<T>> for DeliveryInfo {
             delivery_id: delivery.delivery_id,
             delivery_tag: delivery.delivery_tag,
             rcv_settle_mode: delivery.rcv_settle_mode,
+            identity: delivery.identity.clone(),
+            attachment: delivery.attachment,
             _sealed: Sealed {},
         }
     }
@@ -82,6 +92,8 @@ impl<T> From<&Delivery<T>> for DeliveryInfo {
             delivery_id: delivery.delivery_id,
             delivery_tag: delivery.delivery_tag.clone(),
             rcv_settle_mode: delivery.rcv_settle_mode.clone(),
+            identity: delivery.identity.clone(),
+            attachment: delivery.attachment,
             _sealed: Sealed {},
         }
     }
@@ -90,10 +102,12 @@ impl<T> From<&Delivery<T>> for DeliveryInfo {
 /// Reserved for receiver side
 #[derive(Debug)]
 pub struct Delivery<T> {
+    pub(crate) identity: std::sync::Arc<()>,
+    pub(crate) attachment: crate::endpoint::AttachmentId,
     /// Verify whether this message is bound to a link
     pub(crate) link_output_handle: Handle,
     pub(crate) delivery_id: DeliveryNumber,
-    pub(crate) delivery_tag: DeliveryTag,
+    pub(crate) delivery_tag: std::sync::Arc<DeliveryTag>,
 
     pub(crate) message_format: Option<MessageFormat>,
     pub(crate) rcv_settle_mode: Option<ReceiverSettleMode>,
@@ -147,6 +161,8 @@ impl<T> Delivery<T> {
     pub fn into_parts(self) -> (DeliveryInfo, Message<T>) {
         (
             DeliveryInfo {
+                identity: self.identity.clone(),
+                attachment: self.attachment,
                 delivery_id: self.delivery_id,
                 delivery_tag: self.delivery_tag,
                 rcv_settle_mode: self.rcv_settle_mode,
@@ -303,7 +319,9 @@ pub(crate) struct UnsettledMessage {
     pub(crate) payload: Payload,
     pub(crate) state: Option<DeliveryState>,
     pub(crate) message_format: u32,
-    pub(crate) sender: oneshot::Sender<Result<Option<DeliveryState>, LinkStateError>>,
+    sender: crate::completion::Sender<Result<Option<DeliveryState>, LinkStateError>>,
+    #[cfg(feature = "transaction")]
+    tracking: Option<crate::transaction::ControlTracker>,
 }
 
 impl UnsettledMessage {
@@ -311,17 +329,40 @@ impl UnsettledMessage {
         payload: Payload,
         state: Option<DeliveryState>,
         message_format: u32,
-        sender: oneshot::Sender<Result<Option<DeliveryState>, LinkStateError>>,
+        sender: impl Into<crate::completion::Sender<Result<Option<DeliveryState>, LinkStateError>>>,
     ) -> Self {
         Self {
             payload,
             state,
             message_format,
-            sender,
+            sender: sender.into(),
+            #[cfg(feature = "transaction")]
+            tracking: None,
+        }
+    }
+
+    #[cfg(feature = "transaction")]
+    pub(crate) fn new_tracked(
+        payload: Payload,
+        state: Option<DeliveryState>,
+        message_format: u32,
+        sender: impl Into<crate::completion::Sender<Result<Option<DeliveryState>, LinkStateError>>>,
+        tracking: crate::transaction::ControlTracker,
+    ) -> Self {
+        Self {
+            payload,
+            state,
+            message_format,
+            sender: sender.into(),
+            tracking: Some(tracking),
         }
     }
 
     pub fn settle(self) -> Result<(), Result<Option<DeliveryState>, LinkStateError>> {
+        #[cfg(feature = "transaction")]
+        if let (Some(tracking), Some(state)) = (&self.tracking, &self.state) {
+            tracking.answered_state(state);
+        }
         self.sender.send(Ok(self.state))
     }
 
@@ -329,6 +370,10 @@ impl UnsettledMessage {
         self,
         state: Option<DeliveryState>,
     ) -> Result<(), Result<Option<DeliveryState>, LinkStateError>> {
+        #[cfg(feature = "transaction")]
+        if let (Some(tracking), Some(state)) = (&self.tracking, &state) {
+            tracking.answered_state(state);
+        }
         self.sender.send(Ok(state))
     }
 
@@ -598,7 +643,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let settlement = Settlement::Unsettled {
             delivery_tag: DeliveryTag::from(b"tag".to_vec()),
-            outcome: rx,
+            outcome: rx.into(),
         };
         let session_stop_reason = Arc::new(OnceLock::new());
         session_stop_reason
@@ -627,7 +672,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let settlement = Settlement::Unsettled {
             delivery_tag: DeliveryTag::from(b"tag".to_vec()),
-            outcome: rx,
+            outcome: rx.into(),
         };
         let fut = DeliveryFut::new(settlement, Arc::new(OnceLock::new()));
         drop(tx);
@@ -672,7 +717,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let settlement = Settlement::Unsettled {
             delivery_tag: DeliveryTag::from(b"tag".to_vec()),
-            outcome: rx,
+            outcome: rx.into(),
         };
         let fut = DeliveryFut::new(settlement, Arc::new(OnceLock::new()));
 

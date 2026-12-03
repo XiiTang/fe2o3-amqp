@@ -217,6 +217,7 @@
 #[macro_use]
 mod macros;
 
+pub mod completion;
 pub(crate) mod control;
 pub(crate) mod endpoint;
 pub(crate) mod util;
@@ -262,3 +263,6 @@ cfg_wasm32! {
     pub trait SendBound {}
     impl<T> SendBound for T {}
 }
+
+#[cfg(test)]
+extern crate self as fe2o3_amqp;

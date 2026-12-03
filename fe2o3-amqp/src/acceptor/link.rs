@@ -14,9 +14,7 @@ use fe2o3_amqp_types::{
 };
 
 use crate::{
-    connection::DEFAULT_OUTGOING_BUFFER_SIZE,
-    link::SessionStopReason,
-    session::SessionHandle,
+    connection::DEFAULT_OUTGOING_BUFFER_SIZE, link::SessionStopReason, session::SessionHandle,
     util::Initialized,
 };
 
@@ -28,6 +26,10 @@ use super::{
 
 /// Listener side link endpoint
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the inline sender and receiver representations without allocation"
+)]
 pub enum LinkEndpoint {
     /// Sender
     Sender(crate::link::Sender),
@@ -40,6 +42,7 @@ pub enum LinkEndpoint {
 pub(crate) struct SharedLinkAcceptorFields {
     /// The maximum message size supported by the link endpoint
     pub max_message_size: Option<Ulong>,
+    pub unsettled_limits: Option<crate::link::UnsettledLimits>,
 
     /// Link properties
     pub properties: Option<Fields>,
@@ -79,6 +82,7 @@ impl Default for SharedLinkAcceptorFields {
         Self {
             buffer_size: DEFAULT_OUTGOING_BUFFER_SIZE,
             max_message_size: None,
+            unsettled_limits: None,
             properties: None,
             offered_capabilities: None,
             desired_capabilities: None,
@@ -251,14 +255,12 @@ mod tests {
     use std::sync::{Arc, OnceLock};
 
     use fe2o3_amqp_types::performatives::Attach;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
 
-    use super::{AcceptorAttachError, LinkAcceptor, ListenerSessionHandle, SessionHandle, SessionStopReason};
-    use crate::{
-        control::SessionControl,
-        link::LinkFrame,
-        session::error::Error,
+    use super::{
+        AcceptorAttachError, LinkAcceptor, ListenerSessionHandle, SessionHandle, SessionStopReason,
     };
+    use crate::{control::SessionControl, session::error::Error};
 
     /// Constructs a listener session handle in the "ended" state: the link
     /// listener sender is dropped (as if the session engine exited) and the
@@ -268,8 +270,13 @@ mod tests {
     ) -> ListenerSessionHandle {
         let (_, link_listener) = mpsc::channel::<Attach>(16);
         let (control, _) = mpsc::channel::<SessionControl>(16);
-        let (outgoing, _) = mpsc::channel::<LinkFrame>(16);
-        let (outcome_tx, outcome) = oneshot::channel::<Result<(), Error>>();
+        let (outgoing, _) = crate::session::transfer_queue::channel(
+            16,
+            crate::session::transfer_queue::Routes::new(
+                crate::session::transfer_queue::Routes::DEFAULT,
+            ),
+        );
+        let (outcome_tx, outcome) = crate::util::engine_outcome::EngineOutcome::<Error>::channel();
         drop(outcome_tx);
         let stop_reason_cell = Arc::new(OnceLock::new());
         if let Some(reason) = session_stop_reason {
@@ -277,6 +284,7 @@ mod tests {
         }
         SessionHandle {
             is_ended: false,
+            engine_joined: false,
             control,
             engine_handle: tokio::spawn(async {}),
             outcome,
@@ -291,18 +299,16 @@ mod tests {
     /// ends.
     #[tokio::test]
     async fn accept_reports_recorded_stop_reason() {
-        let mut handle = ended_listener_session_handle(Some(
-            SessionStopReason::ConnectionStopped(crate::connection::ConnectionStopReason::Closed),
-        ));
+        let mut handle = ended_listener_session_handle(Some(SessionStopReason::ConnectionStopped(
+            crate::connection::ConnectionStopReason::Closed,
+        )));
 
         let result = LinkAcceptor::new().accept(&mut handle).await;
 
         match result {
-            Err(AcceptorAttachError::SessionStopped(
-                SessionStopReason::ConnectionStopped(
-                    crate::connection::ConnectionStopReason::Closed,
-                ),
-            )) => {}
+            Err(AcceptorAttachError::SessionStopped(SessionStopReason::ConnectionStopped(
+                crate::connection::ConnectionStopReason::Closed,
+            ))) => {}
             other => panic!("expected SessionStopped(ConnectionClosed), got {:?}", other),
         }
     }

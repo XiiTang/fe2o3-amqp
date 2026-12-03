@@ -17,11 +17,11 @@ use crate::{
         state::LinkState,
         ApplyRemoteDetachError, LinkFrame, SessionStopReason,
     },
-    util::{AsByteIterator, IntoReader},
+    util::AsByteIterator,
     Payload,
 };
 
-use super::{OutputHandle, Settlement};
+use super::Settlement;
 
 pub(crate) trait LinkDetach {
     type DetachError: Send;
@@ -48,7 +48,7 @@ pub(crate) trait LinkDetach {
 
     async fn send_detach(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         closed: bool,
         error: Option<Error>,
     ) -> Result<(), Self::DetachError>;
@@ -75,16 +75,22 @@ pub(crate) trait LinkDetach {
 
 pub(crate) trait LinkAttach {
     type AttachExchange: Send;
-    type AttachError: Send;
+    type AttachError: Send + From<crate::link::UnsettledCapacityExceeded>;
+
+    fn attach_frame_size_error(
+        error: &Self::AttachError,
+    ) -> Option<&crate::frames::amqp::FrameSizeExceeded>;
 
     fn on_incoming_attach(
         &mut self,
         attach: Attach,
     ) -> Result<Self::AttachExchange, Self::AttachError>;
 
+    fn on_incoming_attach_for_close(&mut self, attach: Attach) -> Result<(), Self::AttachError>;
+
     async fn send_attach(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         is_reattaching: bool,
     ) -> Result<(), Self::AttachError>;
 }
@@ -93,14 +99,16 @@ pub(crate) trait Link: LinkAttach + LinkDetach {}
 
 pub(crate) trait LinkExt: Link {
     type FlowState;
-    type Unsettled;
+    type UnsettledEntry: Send + Sync;
+    type Unsettled: Clone
+        + std::ops::Deref<Target = crate::link::unsettled_store::Store<Self::UnsettledEntry>>;
     type Target;
 
     fn local_state(&self) -> &LinkState;
 
     fn name(&self) -> &str;
 
-    fn output_handle_mut(&mut self) -> &mut Option<OutputHandle>;
+    fn output_handle_mut(&mut self) -> &mut Option<super::OutputAttachment>;
 
     /// The shared cell holding why the session (or its connection) stopped
     fn session_stop_reason(&self) -> &Arc<OnceLock<SessionStopReason>>;
@@ -123,15 +131,21 @@ pub(crate) trait LinkExt: Link {
 
     async fn exchange_attach(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         reader: &mut mpsc::Receiver<LinkFrame>,
         is_reattaching: bool,
     ) -> Result<Self::AttachExchange, Self::AttachError>;
 
+    async fn exchange_attach_for_close(
+        &mut self,
+        writer: &crate::session::transfer_queue::Sender,
+        reader: &mut mpsc::Receiver<LinkFrame>,
+    ) -> Result<(), Self::AttachError>;
+
     async fn handle_attach_error(
         &mut self,
         attach_error: Self::AttachError,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         reader: &mut mpsc::Receiver<LinkFrame>,
         session: &mpsc::Sender<SessionControl>,
     ) -> Self::AttachError;
@@ -146,7 +160,7 @@ pub(crate) trait SenderLink: Link + LinkExt {
     #[allow(clippy::too_many_arguments)]
     async fn send_payload<Fut>(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         detached: Fut,
         payload: Payload,
         message_format: MessageFormat,
@@ -161,15 +175,6 @@ pub(crate) trait SenderLink: Link + LinkExt {
     where
         Fut: Future<Output = Option<LinkFrame>> + Send;
 
-    /// Send message with delivery tag that is obtained by consuming a link credit
-    async fn send_payload_with_transfer(
-        &self,
-        writer: &mpsc::Sender<LinkFrame>,
-        message_format: MessageFormat,
-        transfer: Transfer,
-        payload: Payload,
-    ) -> Result<Settlement, Self::TransferError>;
-
     /// Note that it is possible for a disposition sent from sender to receiver
     /// to refer to a delivery which has not yet completed (i.e., a delivery
     /// which is spread over multiple frames and not all frames have yet been
@@ -178,7 +183,7 @@ pub(crate) trait SenderLink: Link + LinkExt {
     #[allow(dead_code)]
     async fn dispose(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         delivery_id: DeliveryNumber,
         delivery_tag: DeliveryTag,
         settled: bool,
@@ -194,7 +199,7 @@ pub(crate) trait SenderLink: Link + LinkExt {
     #[allow(dead_code)]
     async fn batch_dispose(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         ids_and_tags: Vec<(DeliveryNumber, DeliveryTag)>,
         settled: bool,
         state: DeliveryState,
@@ -210,7 +215,7 @@ pub(crate) trait ReceiverLink: Link + LinkExt {
     /// Set and send flow state
     async fn send_flow(
         &self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         link_credit: Option<u32>,
         drain: Option<bool>,
         echo: bool,
@@ -230,11 +235,11 @@ pub(crate) trait ReceiverLink: Link + LinkExt {
         delivery_tag: DeliveryTag,
         section_number: u32,
         section_offset: u64,
-    );
+    ) -> Result<(), Self::TransferError>;
 
     // More than one transfer frames should be hanlded by the
     // `Receiver`
-    fn on_complete_transfer<'a, T, P>(
+    fn on_complete_transfer<T, P>(
         &mut self,
         transfer: Transfer,
         payload: P,
@@ -243,11 +248,11 @@ pub(crate) trait ReceiverLink: Link + LinkExt {
     ) -> Result<Delivery<T>, Self::TransferError>
     where
         for<'de> T: FromBody<'de> + Send,
-        P: IntoReader<'a> + AsByteIterator + Send + 'a;
+        P: AsByteIterator + Send;
 
     async fn dispose(
         &self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         delivery_info: DeliveryInfo,
         settled: Option<bool>,
         state: DeliveryState,
@@ -256,7 +261,7 @@ pub(crate) trait ReceiverLink: Link + LinkExt {
 
     async fn dispose_all(
         &self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         delivery_infos: Vec<DeliveryInfo>,
         settled: Option<bool>,
         state: DeliveryState,

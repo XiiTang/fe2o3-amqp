@@ -1,6 +1,5 @@
 //! Implements session that can handle transaction
 
-
 use std::sync::{Arc, OnceLock};
 
 use fe2o3_amqp_types::{
@@ -9,13 +8,16 @@ use fe2o3_amqp_types::{
     performatives::{Attach, Begin, Detach, Disposition, End, Flow, Transfer},
     transaction::{TransactionError, TransactionId},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
     connection::ConnectionStopReason,
     control::SessionControl,
-    endpoint::{self, IncomingChannel, InputHandle, LinkFlow, OutgoingChannel, OutputHandle},
+    endpoint::{
+        self, AttachmentId, IncomingChannel, InputHandle, LinkFlow, OutgoingChannel,
+        OutputAttachment,
+    },
     link::{target_archetype::VariantOfTargetArchetype, LinkRelay, SessionStopReason},
     session::{
         self,
@@ -33,7 +35,7 @@ use super::{
 pub(crate) async fn allocate_transaction_id(
     control: &mpsc::Sender<SessionControl>,
 ) -> Result<TransactionId, AllocTxnIdError> {
-    let (resp, result) = oneshot::channel();
+    let (resp, result) = crate::completion::channel();
 
     control
         .send(SessionControl::AllocateTransactionId { resp })
@@ -48,7 +50,7 @@ pub(crate) async fn rollback_transaction(
     control: &mpsc::Sender<SessionControl>,
     txn_id: TransactionId,
 ) -> Result<Accepted, DischargeError> {
-    let (resp, result) = oneshot::channel();
+    let (resp, result) = crate::completion::channel();
 
     control
         .send(SessionControl::RollbackTransaction { txn_id, resp })
@@ -64,7 +66,7 @@ pub(crate) async fn commit_transaction(
     control: &mpsc::Sender<SessionControl>,
     txn_id: TransactionId,
 ) -> Result<Accepted, DischargeError> {
-    let (resp, result) = oneshot::channel();
+    let (resp, result) = crate::completion::channel();
 
     control
         .send(SessionControl::CommitTransaction { txn_id, resp })
@@ -149,7 +151,6 @@ where
     }
 }
 
-
 impl<S> endpoint::HandleDischarge for TxnSession<S>
 where
     S: endpoint::Session<Error = session::error::SessionInnerError> + Send + Sync,
@@ -223,7 +224,6 @@ where
     }
 }
 
-
 impl<S> endpoint::Session for TxnSession<S>
 where
     S: endpoint::Session<Error = session::error::SessionInnerError> + Send + Sync,
@@ -236,6 +236,14 @@ where
 
     fn local_state(&self) -> &Self::State {
         self.session.local_state()
+    }
+
+    fn report_unsettled_capacity(&self, cause: &crate::link::UnsettledCapacityExceeded) {
+        self.session.report_unsettled_capacity(cause)
+    }
+
+    fn report_result(&self, result: &Result<(), crate::session::error::SessionInnerError>) {
+        self.session.report_result(result)
     }
 
     fn set_session_stop_reason(&mut self, reason: SessionStopReason) {
@@ -259,7 +267,7 @@ where
         &mut self,
         link_name: String,
         link_relay: Option<LinkRelay<()>>,
-    ) -> Result<OutputHandle, Self::AllocError> {
+    ) -> Result<OutputAttachment, Self::AllocError> {
         self.session.allocate_link(link_name, link_relay)
     }
 
@@ -268,13 +276,17 @@ where
         link_name: String,
         link_relay: LinkRelay<()>,
         input_handle: InputHandle,
-    ) -> Result<OutputHandle, Self::AllocError> {
+    ) -> Result<OutputAttachment, Self::AllocError> {
         self.session
             .allocate_incoming_link(link_name, link_relay, input_handle)
     }
 
-    fn deallocate_link(&mut self, output_handle: OutputHandle) -> bool {
-        self.session.deallocate_link(output_handle)
+    fn deallocate_link(&mut self, attachment: &OutputAttachment) -> bool {
+        self.session.deallocate_link(attachment)
+    }
+
+    fn retire_link_allocation(&mut self, attachment: &OutputAttachment) -> bool {
+        self.session.retire_link_allocation(attachment)
     }
 
     fn on_incoming_begin(
@@ -310,6 +322,10 @@ where
         self.session.on_incoming_flow(flow).await
     }
 
+    fn on_refused_incoming_transfer(&mut self) {
+        self.session.on_refused_incoming_transfer();
+    }
+
     async fn on_incoming_transfer(
         &mut self,
         transfer: Transfer,
@@ -333,7 +349,7 @@ where
     fn on_incoming_disposition(
         &mut self,
         disposition: Disposition,
-    ) -> Result<Option<Vec<Disposition>>, Self::Error> {
+    ) -> Result<Option<crate::session::DispositionEchoes>, Self::Error> {
         match &disposition.state {
             Some(DeliveryState::TransactionalState(state)) => {
                 let txn_id = &state.txn_id;
@@ -355,7 +371,7 @@ where
     async fn on_incoming_detach(
         &mut self,
         detach: Detach,
-    ) -> Result<Option<Detach>, Self::Error> {
+    ) -> Result<Option<(Detach, AttachmentId)>, Self::Error> {
         self.session.on_incoming_detach(detach).await
     }
 
@@ -388,8 +404,16 @@ where
         self.session.on_outgoing_attach(attach)
     }
 
-    fn on_outgoing_flow(&mut self, flow: LinkFlow) -> Result<SessionFrame, Self::Error> {
-        self.session.on_outgoing_flow(flow)
+    fn on_outgoing_flow(
+        &mut self,
+        flow: LinkFlow,
+        attachment: AttachmentId,
+    ) -> Result<Option<SessionFrame>, Self::Error> {
+        self.session.on_outgoing_flow(flow, attachment)
+    }
+
+    fn receive_window(&self) -> &Arc<crate::session::receive_window::ReceiveWindow> {
+        self.session.receive_window()
     }
 
     fn maybe_outgoing_session_flow(&mut self) -> Option<SessionOutgoingItem> {
@@ -399,22 +423,31 @@ where
     fn on_outgoing_transfer(
         &mut self,
         input_handle: InputHandle,
+        attachment: AttachmentId,
         transfer: Transfer,
         payload: Payload,
-        is_first: bool,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Option<SessionOutgoingItem>, Self::Error> {
         self.session
-            .on_outgoing_transfer(input_handle, transfer, payload, is_first)
+            .on_outgoing_transfer(input_handle, attachment, transfer, payload, queue_slot)
     }
 
     fn on_outgoing_disposition(
         &mut self,
         disposition: Disposition,
+        attachment: Option<AttachmentId>,
     ) -> Result<SessionFrame, Self::Error> {
-        self.session.on_outgoing_disposition(disposition)
+        self.session
+            .on_outgoing_disposition(disposition, attachment)
     }
 
-    fn on_outgoing_detach(&mut self, detach: Detach, expects_echo: bool) -> Option<SessionFrame> {
-        self.session.on_outgoing_detach(detach, expects_echo)
+    fn on_outgoing_detach(
+        &mut self,
+        detach: Detach,
+        attachment: AttachmentId,
+        expects_echo: bool,
+    ) -> Option<SessionFrame> {
+        self.session
+            .on_outgoing_detach(detach, attachment, expects_echo)
     }
 }

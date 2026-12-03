@@ -7,22 +7,28 @@ use fe2o3_amqp_types::{
         self, DeliveryNumber, DeliveryTag, MessageFormat, ReceiverSettleMode, Role,
         SenderSettleMode, SequenceNo, SessionError,
     },
-    messaging::{DeliveryState, Received, Source, Target, TargetArchetype},
+    messaging::{DeliveryState, Received, Source, TargetArchetype},
     performatives::{Attach, Detach, Disposition, Transfer},
     primitives::{OrderedMap, Symbol},
 };
 
 pub use error::*;
 
-use parking_lot::RwLock;
-pub use receiver::{CreditMode, Receiver, ReceiverDisposer};
+pub use receiver::{
+    CreditMode, Receiver, ReceiverCollectionStep, ReceiverDetachError, ReceiverDetachStep,
+    ReceiverDisposer, ReceiverReadStep, ReceiverTransferEffect, ReceiverTransferObserver,
+    ReceiverTransferProgress,
+};
 pub use sender::Sender;
-use serde_amqp::serialized_size;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 use crate::{
     control::SessionControl,
-    endpoint::{self, InputHandle, LinkAttach, LinkDetach, LinkFlow, OutputHandle, Settlement},
+    endpoint::{
+        self, AttachmentId, InputHandle, LinkDetach, LinkFlow, OutputAttachment, Settlement,
+    },
     link::delivery::UnsettledMessage,
     util::{AsDeliveryState, Consumer, Produce, Producer},
     Payload,
@@ -44,8 +50,11 @@ pub(crate) use frame::*;
 pub mod builder;
 pub mod delivery;
 mod error;
+mod incoming_recovery;
 mod incomplete_transfer;
+pub mod receive_budget;
 pub mod receiver;
+mod receiver_delivery;
 mod receiver_link;
 pub(crate) mod resumption;
 pub mod sender;
@@ -54,6 +63,43 @@ pub(crate) mod shared_inner;
 mod source;
 pub(crate) mod state;
 pub mod target_archetype;
+pub(crate) mod unsettled_store;
+pub use unsettled_store::{UnsettledCapacityExceeded, UnsettledLimits};
+
+pub(crate) fn attach_declined(attach: &Attach, peer_role: &Role) -> bool {
+    &attach.role == peer_role
+        && match peer_role {
+            Role::Sender => attach.source.is_none(),
+            Role::Receiver => attach.target.is_none(),
+        }
+}
+
+/// Native custody after an attempted Resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeEndpoint {
+    /// The link can still be resumed.
+    Suspended,
+    /// Native Detach proved the link was closed.
+    Closed,
+    /// The attachment still needs its original cleanup.
+    Unproved,
+}
+
+impl From<&LinkState> for ResumeEndpoint {
+    fn from(state: &LinkState) -> Self {
+        match state {
+            LinkState::Detached => Self::Suspended,
+            LinkState::Closed => Self::Closed,
+            _ => Self::Unproved,
+        }
+    }
+}
+
+/// Internal purpose of Attach validation; close-only never reconciles deliveries.
+pub(crate) enum AttachPurpose {
+    Ordinary,
+    CloseOnly,
+}
 
 /// Default amount of link credit
 pub const DEFAULT_CREDIT: SequenceNo = 200;
@@ -73,11 +119,11 @@ pub(crate) type SenderLink<T> = Link<role::SenderMarker, T, SenderFlowState, Uns
 
 /// Type alias for receiver link that ONLY represents the inner state of receiver
 pub(crate) type ReceiverLink<T> =
-    Link<role::ReceiverMarker, T, ReceiverFlowState, Option<DeliveryState>>;
+    Link<role::ReceiverMarker, T, ReceiverFlowState, receiver_delivery::ReceiverDelivery>;
 
-pub(crate) type ArcUnsettledMap<S> = Arc<RwLock<Option<UnsettledMap<S>>>>;
+pub(crate) type ArcUnsettledMap<S> = Arc<unsettled_store::Store<S>>;
 pub(crate) type ArcSenderUnsettledMap = ArcUnsettledMap<UnsettledMessage>;
-pub(crate) type ArcReceiverUnsettledMap = ArcUnsettledMap<Option<DeliveryState>>;
+pub(crate) type ArcReceiverUnsettledMap = ArcUnsettledMap<receiver_delivery::ReceiverDelivery>;
 
 pub mod role {
     //! Type state definition of link role
@@ -182,11 +228,13 @@ pub(crate) struct Link<R, T, F, M> {
     pub(crate) role: PhantomData<R>,
 
     pub(crate) local_state: LinkState,
+    pub(crate) operation_dispatch: Option<Arc<std::sync::atomic::AtomicBool>>,
     // pub(crate) state_code: Arc<AtomicU8>,
     pub(crate) name: String,
 
-    pub(crate) output_handle: Option<OutputHandle>, // local handle
-    pub(crate) input_handle: Option<InputHandle>,   // remote handle
+    /// The local handle and the attachment it was allocated for
+    pub(crate) output_handle: Option<OutputAttachment>,
+    pub(crate) input_handle: Option<InputHandle>, // remote handle
 
     /// The `Sender` will manage whether to wait for incoming disposition
     pub(crate) snd_settle_mode: SenderSettleMode,
@@ -217,7 +265,16 @@ pub(crate) struct Link<R, T, F, M> {
 
     pub(crate) verify_incoming_source: bool,
     pub(crate) verify_incoming_target: bool,
+
+    /// Reports the library's refusal of an Attach answer before cleanup
+    pub(crate) attach_refused: Option<AttachRefusalReporter>,
 }
+
+/// The library's refusal of the peer's Attach answer, borrowed as the role's
+/// own attach error.
+pub(crate) type AttachRefusalReporter = crate::session::Reporter<dyn std::error::Error + 'static>;
+/// The callback [`Builder::attach_refusal_reporter`](builder::Builder::attach_refusal_reporter) takes.
+pub type AttachRefusalReport = Arc<dyn Fn(&(dyn std::error::Error + 'static)) + Send + Sync>;
 
 impl<R, T, F, M> Link<R, T, F, M>
 where
@@ -258,13 +315,13 @@ where
         }
     }
 
-    fn as_complete_attach(&self, handle: OutputHandle, is_reattaching: bool) -> Attach {
+    fn as_complete_attach(&self, handle: endpoint::OutputHandle, is_reattaching: bool) -> Attach {
         self.as_attach_inner(handle, is_reattaching, 1)
     }
 
     fn as_attach_inner(
         &self,
-        handle: OutputHandle,
+        handle: endpoint::OutputHandle,
         is_reattaching: bool,
         partial_unsettled: usize,
     ) -> Attach {
@@ -301,26 +358,56 @@ where
         }
     }
 
-    fn as_maybe_incomplete_attach(
+    fn as_checked_attach(
         &self,
-        max_frame_size: usize,
-        handle: OutputHandle,
+        handle: endpoint::OutputHandle,
         is_reattaching: bool,
     ) -> Result<Attach, SendAttachErrorKind> {
-        let mut denominator = 1usize; // This is going to be the denominator
-
-        let mut attach = self.as_attach_inner(handle.clone(), is_reattaching, denominator);
-        // `SizeSerializer` computes the serialized size without allocating a
-        // buffer; only the size is needed here.
-        while serialized_size(&attach).map_err(|_| SendAttachErrorKind::IllegalState)? // This should not happen
-            > max_frame_size
-        {
-            denominator *= 2;
-
-            attach = self.as_attach_inner(handle.clone(), is_reattaching, denominator);
+        let complete = self.as_complete_attach(handle.clone(), is_reattaching);
+        let complete_error = match self.check_control(&complete) {
+            Ok(()) => return Ok(complete),
+            Err(error) => error,
+        };
+        let Some(count) = complete.unsettled.as_ref().map(|map| map.len()) else {
+            return Err(complete_error);
+        };
+        if !matches!(complete_error, SendAttachErrorKind::ControlFrameTooLarge(_)) {
+            return Err(complete_error);
         }
+        let empty_at = count.saturating_add(1);
+        let minimum = self.as_attach_inner(handle.clone(), is_reattaching, empty_at);
+        self.check_control(&minimum)?;
+        let mut denominator = 2;
+        while denominator < empty_at {
+            let attach = self.as_attach_inner(handle.clone(), is_reattaching, denominator);
+            match self.check_control(&attach) {
+                Ok(()) => return Ok(attach),
+                Err(SendAttachErrorKind::ControlFrameTooLarge(_)) => {
+                    denominator = denominator.saturating_mul(2);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(minimum)
+    }
 
-        Ok(attach)
+    fn check_control(&self, control: &impl serde::Serialize) -> Result<(), SendAttachErrorKind> {
+        crate::frames::amqp::check_control(control, self.max_frame_size).map_err(
+            |error| match error {
+                crate::transport::Error::FrameSizeExceeded(size) => size.into(),
+                _ => SendAttachErrorKind::IllegalState,
+            },
+        )
+    }
+
+    async fn retire_unadvertised_attach(&mut self, session: &mpsc::Sender<SessionControl>) {
+        if let Some(attachment) = self.output_handle.take() {
+            // The allocation belongs to this exact attachment. A stopped Session
+            // already reclaims it when it drops its routing state.
+            let _ = session
+                .send(SessionControl::DeallocateLink(attachment))
+                .await;
+        }
     }
 
     /// # Cancel safety
@@ -329,38 +416,17 @@ where
     /// `tokio::mpsc::Sender`, which is cancel safe.
     pub(crate) async fn send_attach_inner(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         is_reattaching: bool,
+        _purpose: &AttachPurpose,
     ) -> Result<(), SendAttachErrorKind> {
         // Create Attach frame
         let handle = match &self.output_handle {
-            Some(h) => h.clone(),
+            Some(attachment) => attachment.handle.clone(),
             None => return Err(SendAttachErrorKind::IllegalState),
         };
 
-        let unsettled_map_len = if is_reattaching {
-            // If reattaching, the unsettled map MUST be null
-            //
-            // It is ok to clear the map here because link will always try to send attach
-            // before it handles the remote attach.
-            let mut guard = self.unsettled.write();
-            *guard = None;
-            None
-        } else {
-            let guard = self.unsettled.read();
-            guard.as_ref().map(|m| m.len())
-        };
-
-        let attach = match unsettled_map_len {
-            Some(0) | None => self.as_complete_attach(handle, is_reattaching),
-            Some(_) => {
-                // The connection engine publishes the negotiated encoder max
-                // frame size before the connection handle is created; links
-                // are only attached after the connection is opened, so the
-                // value is always populated.
-                self.as_maybe_incomplete_attach(self.max_frame_size, handle, is_reattaching)?
-            }
-        };
+        let attach = self.as_checked_attach(handle, is_reattaching)?;
         let incomplete_unsettled = attach.incomplete_unsettled;
         let frame = LinkFrame::Attach(attach);
 
@@ -373,6 +439,9 @@ where
                         Some(reason) => SendAttachErrorKind::SessionStopped(reason.clone()),
                         None => SendAttachErrorKind::IllegalState, // defensive: no stop reason recorded; failure is link-local
                     })?;
+                if let Some(flag) = &self.operation_dispatch {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 if incomplete_unsettled {
                     self.local_state = LinkState::IncompleteAttachSent
                 } else {
@@ -394,6 +463,9 @@ where
             _ => return Err(SendAttachErrorKind::IllegalState),
         }
 
+        if is_reattaching {
+            self.unsettled.clear_for_reattach();
+        }
         Ok(())
     }
 }
@@ -438,21 +510,24 @@ where
     #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     async fn send_detach(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         closed: bool,
         error: Option<definitions::Error>,
     ) -> Result<(), Self::DetachError> {
-        // Change the state whether sending the detach frame succeeds or not
-        match (&self.local_state, closed) {
-            (LinkState::Attached, false) => self.local_state = LinkState::DetachSent,
-            (LinkState::Attached, true) => self.local_state = LinkState::CloseSent,
+        // Preserve the attached state if queuing is cancelled or refused before dispatch.
+        let next_state = match (&self.local_state, closed) {
+            (
+                LinkState::Attached | LinkState::AttachSent | LinkState::IncompleteAttachSent,
+                false,
+            ) => LinkState::DetachSent,
+            (LinkState::Attached, true) => LinkState::CloseSent,
             _ => return Err(DetachError::IllegalState),
         };
 
         match self.output_handle.clone() {
             Some(handle) => {
                 let detach = Detach {
-                    handle: handle.into(),
+                    handle: handle.handle.clone().into(),
                     closed,
                     error,
                 };
@@ -463,16 +538,27 @@ where
                 log::debug!("Sending detach: {:?}", detach);
 
                 // An error here means the session is already closed, so we can't send a detach
-                let result = writer
-                    .send(LinkFrame::Detach(detach))
+                writer
+                    .send(LinkFrame::Detach(detach, handle.id))
                     .await // cancel safe
                     .map_err(|_| match self.session_stop_reason.get() {
                         Some(reason) => DetachError::SessionStopped(reason.clone()),
                         None => DetachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                    });
+                    })?;
 
-                self.output_handle.take();
-                result
+                self.local_state = next_state;
+                if let Some(flag) = &self.operation_dispatch {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                // The receiver must parse the original attachment's admitted
+                // prefix until its first native Detach, including after Close.
+                // Sender/controller close retain their existing release rule.
+                if !matches!(self.local_state, LinkState::DetachSent)
+                    && R::into_role() != Role::Receiver
+                {
+                    self.output_handle.take();
+                }
+                Ok(())
             }
             None => Err(DetachError::IllegalState),
         }
@@ -533,6 +619,8 @@ pub(crate) enum LinkRelay<O> {
         unsettled: ArcReceiverUnsettledMap,
         receiver_settle_mode: ReceiverSettleMode,
         more: bool,
+        current_tag: Option<DeliveryTag>,
+        current_delivery_id: Option<DeliveryNumber>,
     },
 }
 
@@ -564,10 +652,15 @@ impl LinkRelay<()> {
             unsettled,
             receiver_settle_mode,
             more: false,
+            current_tag: None,
+            current_delivery_id: None,
         }
     }
 
-    pub fn with_output_handle(self, output_handle: OutputHandle) -> LinkRelay<OutputHandle> {
+    pub fn with_output_handle(
+        self,
+        output_handle: OutputAttachment,
+    ) -> LinkRelay<OutputAttachment> {
         match self {
             LinkRelay::Sender {
                 tx,
@@ -588,6 +681,8 @@ impl LinkRelay<()> {
                 unsettled,
                 receiver_settle_mode,
                 more,
+                current_tag,
+                current_delivery_id,
                 ..
             } => LinkRelay::Receiver {
                 tx,
@@ -596,35 +691,55 @@ impl LinkRelay<()> {
                 unsettled,
                 receiver_settle_mode,
                 more,
+                current_tag,
+                current_delivery_id,
             },
         }
     }
 }
 
-impl LinkRelay<OutputHandle> {
-    pub(crate) async fn send(
-        &mut self,
-        frame: LinkFrame,
-    ) -> Result<(), Box<mpsc::error::SendError<LinkFrame>>> {
+pub(crate) enum RouteChange {
+    Add(
+        DeliveryNumber,
+        DeliveryTag,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+    Retire(DeliveryNumber, DeliveryTag),
+}
+
+impl LinkRelay<OutputAttachment> {
+    pub(crate) fn attachment_id(&self) -> crate::endpoint::AttachmentId {
+        match self {
+            Self::Sender { output_handle, .. } | Self::Receiver { output_handle, .. } => {
+                output_handle.id
+            }
+        }
+    }
+
+    pub(crate) async fn send(&mut self, frame: LinkFrame) -> Result<(), LinkRelayError> {
         match self {
             LinkRelay::Sender { tx, .. } => tx.send(frame).await,
             LinkRelay::Receiver { tx, .. } => tx.send(frame).await,
         }
-        .map_err(Box::new)
+        .map_err(|_| LinkRelayError::UnattachedHandle)
     }
 
     #[allow(unused_variables)]
+    /// Hands a flow to the link; a flow it answers with goes out for the
+    /// relay's attachment.
     pub(crate) async fn on_incoming_flow(
         &mut self,
         flow: LinkFlow,
-    ) -> Result<Option<LinkFlow>, LinkRelayError> {
+    ) -> Result<Option<(LinkFlow, AttachmentId)>, LinkRelayError> {
         match self {
             LinkRelay::Sender {
                 flow_state,
                 output_handle,
                 tx,
+                unsettled,
                 ..
             } => {
+                unsettled.check()?;
                 #[cfg(feature = "transaction")]
                 {
                     use serde_amqp::Value;
@@ -632,22 +747,27 @@ impl LinkRelay<OutputHandle> {
                         flow.properties.as_ref().and_then(|m| m.get(TXN_ID_KEY))
                     {
                         let frame = LinkFrame::Acquisition(txn_id.clone());
-                        tx.send(frame)
-                            .await
+                        unsettled
+                            .until_terminated(tx.send(frame))
+                            .await?
                             .map_err(|_| LinkRelayError::UnattachedHandle)?;
                     }
                 }
 
-                let ret = flow_state.produce((flow, output_handle.clone())).await;
-                Ok(ret)
+                let ret = flow_state
+                    .produce((flow, output_handle.handle.clone()))
+                    .await;
+                Ok(ret.map(|flow| (flow, output_handle.id)))
             }
             LinkRelay::Receiver {
                 flow_state,
                 output_handle,
+                unsettled,
                 ..
             } => {
-                let ret = flow_state.on_incoming_flow(flow, output_handle.clone());
-                Ok(ret)
+                unsettled.check()?;
+                let ret = flow_state.on_incoming_flow(flow, output_handle.handle.clone());
+                Ok(ret.map(|flow| (flow, output_handle.id)))
             }
         }
     }
@@ -656,91 +776,38 @@ impl LinkRelay<OutputHandle> {
     #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub(crate) fn on_incoming_disposition(
         &mut self,
-        _role: Role, // Is a role check necessary?
+        _role: Role,
         settled: bool,
         state: Option<DeliveryState>,
-        // Disposition only contains the delivery ids, which are assigned by the
-        // sessions
         delivery_tag: DeliveryTag,
-    ) -> bool {
+    ) -> Result<bool, UnsettledCapacityExceeded> {
         match self {
             LinkRelay::Sender {
                 unsettled,
                 receiver_settle_mode,
                 ..
             } => {
-                let echo = if settled {
-                    // Upon receiving the updated delivery state from the receiver, the sender will, if it has not already spontaneously
-                    // attained a terminal state (e.g., through the expiry of the TTL at the sender), update its view of the state and
-                    // communicate this back to the sending application.
-
-                    // Since we are settling (ie. forgetting) this message, we don't care whether the
-                    // receiving end is alive or not
-                    {
-                        let mut guard = unsettled.write();
-                        guard
-                            .as_mut()
-                            .and_then(|m| m.swap_remove(&delivery_tag))
-                            .map(|msg| msg.settle_with_state(state));
+                unsettled.check()?;
+                let terminal = state.as_ref().is_some_and(DeliveryState::is_terminal);
+                if settled || terminal {
+                    if let Some(message) = unsettled.withdraw(&delivery_tag) {
+                        let _ = message.settle_with_state(state);
                     }
-                    false
                 } else {
-                    let is_terminal = match &state {
-                        Some(s) => s.is_terminal(),
-                        None => false, // Probably should not assume the state is not specified
-                    };
-                    {
-                        let mut guard = unsettled.write();
-                        // Once the receiving application has finished processing the message,
-                        // it indicates to the link endpoint a **terminal delivery state** that
-                        // reflects the outcome of the application processing
-                        if is_terminal {
-                            let _result = guard
-                                .as_mut()
-                                .and_then(|m| m.swap_remove(&delivery_tag))
-                                .map(|msg| msg.settle_with_state(state));
-                        } else if let Some(msg) =
-                            guard.as_mut().and_then(|m| m.get_mut(&delivery_tag))
-                        {
-                            msg.state = state;
-                        }
-                    }
-
-                    // If the receiver is in mode Second, it will send a non-settled terminal state
-                    // to indicate end of processing
-                    match receiver_settle_mode {
-                        ReceiverSettleMode::First => {
-                            // The receiver will spontaneously settle all incoming transfers.
-                            false
-                        }
-                        ReceiverSettleMode::Second => {
-                            // The receiver will only settle after sending the disposition to
-                            // the sender and receiving a disposition indicating settlement of the
-                            // delivery from the sender.
-
-                            // is_terminal
-                            true
-                        }
-                    }
-                };
-
-                echo
+                    unsettled.set_state(&delivery_tag, state)?;
+                }
+                Ok(!settled
+                    && terminal
+                    && matches!(receiver_settle_mode, ReceiverSettleMode::Second))
             }
             LinkRelay::Receiver { unsettled, .. } => {
+                unsettled.check()?;
                 if settled {
-                    let mut guard = unsettled.write();
-                    // let _state = remove_from_unsettled(unsettled, &delivery_tag).await;
-                    let _state = guard.as_mut().and_then(|m| m.swap_remove(&delivery_tag));
+                    unsettled.remove(&delivery_tag);
                 } else {
-                    let mut guard = unsettled.write();
-                    if let Some(msg_state) = guard.as_mut().and_then(|m| m.get_mut(&delivery_tag)) {
-                        *msg_state = state;
-                    }
+                    unsettled.update(&delivery_tag, |entry| entry.remote_state(state))?;
                 }
-
-                // Only the sender needs to auto-reply to receiver's disposition, thus
-                // `echo = false`
-                false
+                Ok(false)
             }
         }
     }
@@ -748,65 +815,132 @@ impl LinkRelay<OutputHandle> {
     /// LinkRelay operates in session's event loop
     ///
     /// The session needs a map of delivery_id and delivery_tag
-    pub(crate) async fn on_incoming_transfer(
+    #[cfg(test)]
+    async fn on_incoming_transfer(
         &mut self,
         transfer: Transfer,
         payload: Payload,
+        window_slot: Option<crate::session::receive_window::Slot>,
     ) -> Result<Option<(DeliveryNumber, DeliveryTag)>, LinkRelayError> {
+        let routes = crate::session::transfer_queue::Routes::new(1);
+        self.accept_transfer(transfer, payload, window_slot, |_, _| {
+            routes
+                .admit()
+                .map(Some)
+                .map_err(|maximum| LinkRelayError::DeliveryRouteLimit { maximum })
+        })
+        .await
+        .map(|change| match change {
+            Some(RouteChange::Add(id, tag, _)) => Some((id, tag)),
+            _ => None,
+        })
+    }
+
+    pub(crate) async fn accept_transfer(
+        &mut self,
+        transfer: Transfer,
+        payload: Payload,
+        window_slot: Option<crate::session::receive_window::Slot>,
+        admit_route: impl FnOnce(
+                DeliveryNumber,
+                &DeliveryTag,
+            ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, LinkRelayError>
+            + Send,
+    ) -> Result<Option<RouteChange>, LinkRelayError> {
         match self {
             LinkRelay::Sender { .. } => Err(LinkRelayError::TransferFrameToSender),
             LinkRelay::Receiver {
                 tx,
-                receiver_settle_mode,
+                output_handle,
+                unsettled,
                 more,
+                current_tag,
+                current_delivery_id,
                 ..
             } => {
-                let settled = transfer.settled.unwrap_or(false);
-                let delivery_id = transfer.delivery_id;
-                let delivery_tag = transfer.delivery_tag.clone();
-                let transfer_more = transfer.more;
-
-                // The receiver derives first/continuation from its own
-                // incomplete-transfer state. A remote peer may repeat the
-                // delivery-id/tag on continuation frames, so presence must not
-                // be used here.
-                let frame = LinkTransfer {
-                    input_handle: InputHandle::from(transfer.handle.clone()),
-                    performative: transfer,
-                    payload,
+                let first = !*more;
+                if first
+                    && (transfer.delivery_id.is_none()
+                        || transfer.delivery_tag.is_none()
+                        || transfer.message_format.is_none())
+                {
+                    return Err(LinkRelayError::InvalidTransfer);
+                }
+                if transfer.delivery_tag.as_ref().is_some_and(|tag| {
+                    tag.len() > 32
+                        || (!first && current_tag.as_ref().is_some_and(|current| current != tag))
+                }) {
+                    return Err(LinkRelayError::InvalidTransfer);
+                }
+                // A mismatched continuation ID belongs to the existing
+                // receiver parser's malformed-delivery path. It cannot prove
+                // settlement of either route.
+                let conflicting_id = !first
+                    && transfer
+                        .delivery_id
+                        .is_some_and(|id| Some(id) != *current_delivery_id);
+                let settled = transfer.settled.unwrap_or(false) || transfer.aborted;
+                let delivery_id = if first {
+                    transfer.delivery_id
+                } else {
+                    *current_delivery_id
                 };
-                tx.send(LinkFrame::RemoteTransfer(frame))
-                    .await
-                    .map_err(|_| LinkRelayError::UnattachedHandle)?;
-
-                if !settled {
-                    if let ReceiverSettleMode::Second = receiver_settle_mode {
-                        // The delivery-id MUST be supplied on the first transfer of a
-                        // multi-transfer delivery.
-                        // And self.more should be false upon the first transfer
-                        if !(*more) {
-                            // The same delivery ID should be used for a multi-transfer delivery
-                            match (delivery_id, delivery_tag) {
-                                (Some(id), Some(tag)) => return Ok(Some((id, tag))),
-                                _ => {
-                                    // This should be an error, but it will be handled by
-                                    // the link instead of the session. So just return a None
-                                    return Ok(None);
-                                }
+                let tag = transfer
+                    .delivery_tag
+                    .clone()
+                    .or_else(|| current_tag.clone());
+                let mut change = None;
+                if let Some(tag) = &tag {
+                    unsettled.check()?;
+                    if settled && !conflicting_id {
+                        unsettled.remove(tag);
+                        change = delivery_id.map(|id| RouteChange::Retire(id, tag.clone()));
+                    } else if first {
+                        let known = unsettled
+                            .read()
+                            .as_ref()
+                            .is_some_and(|map| map.contains_key(tag));
+                        if known && !transfer.resume {
+                            return Err(LinkRelayError::InvalidTransfer);
+                        }
+                        // A known resumption and an ordinary new delivery both
+                        // need correlation before the relay can accept them.
+                        if known || !transfer.resume {
+                            let id = delivery_id.expect("validated first Transfer");
+                            change = admit_route(id, tag)?
+                                .map(|permit| RouteChange::Add(id, tag.clone(), permit));
+                            if !known {
+                                unsettled.insert(
+                                    tag.clone(),
+                                    receiver_delivery::ReceiverDelivery::new(
+                                        transfer.state.clone(),
+                                    ),
+                                )?;
                             }
                         }
-                        // The last transfer of multi-transfer delivery should have
-                        // `more` set to false
-                        *more = transfer_more;
                     }
                 }
-                Ok(None)
+                *more = transfer.more && !transfer.aborted;
+                *current_delivery_id = if *more { delivery_id } else { None };
+                *current_tag = if *more { tag } else { None };
+                unsettled
+                    .until_terminated(tx.send(LinkFrame::Transfer {
+                        input_handle: InputHandle::from(transfer.handle.clone()),
+                        attachment: output_handle.id,
+                        performative: transfer,
+                        payload,
+                        window_slot,
+                        queue_slot: None,
+                    }))
+                    .await?
+                    .map_err(|_| LinkRelayError::UnattachedHandle)?;
+                Ok(change)
             }
         }
     }
 
-    /// Forward an incoming detach into the link engine's channel. A failure
-    /// to send only means the link endpoint was dropped.
+    /// Forward an incoming detach into the link engine's channel. A dropped
+    /// or exhausted reader cannot delay the required peer reply.
     ///
     /// If the peer detached the link on its own, also returns the reply
     /// detach for the session to send back, and fails the still-pending
@@ -820,7 +954,12 @@ impl LinkRelay<OutputHandle> {
         detach: Detach,
         remote_initiated: bool,
     ) -> Option<Detach> {
-        let frame = LinkFrame::Detach(detach.clone());
+        let attachment = match self {
+            LinkRelay::Sender { output_handle, .. } | LinkRelay::Receiver { output_handle, .. } => {
+                output_handle.id
+            }
+        };
+        let frame = LinkFrame::Detach(detach.clone(), attachment);
         match self {
             LinkRelay::Sender {
                 tx,
@@ -828,9 +967,14 @@ impl LinkRelay<OutputHandle> {
                 unsettled,
                 ..
             } => {
-                // A send failure means the link endpoint was dropped; the
-                // response (if any) must still go out.
-                let forward_result = tx.send(frame).await;
+                // The peer closed the link: the store closes before the
+                // forward, which can wait for room in the link's channel, so
+                // no delivery registered meanwhile waits for an outcome.
+                if remote_initiated && detach.closed {
+                    unsettled.close(remote_close_error(&detach));
+                }
+                // Admitted teardown owns its actual reply even after Store exhaustion.
+                let forwarded = tx.send(frame).await.is_ok();
 
                 if !remote_initiated {
                     // The detach is the response to our own detach/close. The
@@ -838,14 +982,10 @@ impl LinkRelay<OutputHandle> {
                     // frame — unless the endpoint was dropped, in which case
                     // the forward fails and nothing else would fail the
                     // deliveries that are still pending on the closed link.
-                    if forward_result.is_err() && detach.closed {
-                        fail_pending_unsettled(unsettled, &detach);
+                    if !forwarded && detach.closed {
+                        unsettled.close(remote_close_error(&detach));
                     }
                     return None;
-                }
-
-                if detach.closed {
-                    fail_pending_unsettled(unsettled, &detach);
                 }
 
                 Some(Detach {
@@ -872,19 +1012,11 @@ impl LinkRelay<OutputHandle> {
     }
 }
 
-/// Fail the pending deliveries of a sender link.
-///
-/// The entries are removed from the shared map before failing, so the link's
-/// drop path and the relay cannot fail the same delivery twice.
-fn fail_pending_unsettled(unsettled: &ArcSenderUnsettledMap, detach: &Detach) {
-    if let Some(entries) = unsettled.write().take() {
-        for (_, entry) in entries {
-            let error = match detach.error.clone() {
-                Some(error) => LinkStateError::RemoteClosedWithError(error),
-                None => LinkStateError::RemoteClosed,
-            };
-            let _ = entry.fail(error);
-        }
+/// The error a peer's closing detach fails a sender's deliveries with.
+fn remote_close_error(detach: &Detach) -> LinkStateError {
+    match detach.error.clone() {
+        Some(error) => LinkStateError::RemoteClosedWithError(error),
+        None => LinkStateError::RemoteClosed,
     }
 }
 
@@ -914,25 +1046,17 @@ pub(crate) mod test_util {
     //! reattach. It drives either side of the race (the closing side via
     //! `close_with_error` or the suspending side via `detach_with_error`).
 
-    use std::marker::PhantomData;
-    use std::sync::atomic::AtomicU32;
-    use std::sync::{Arc, OnceLock};
-
     use fe2o3_amqp_types::{
-        definitions::{Handle, ReceiverSettleMode, SenderSettleMode},
-        messaging::Target,
+        definitions::Handle,
         performatives::{Attach, Detach},
     };
-    use parking_lot::RwLock;
     use tokio::sync::mpsc;
 
-    use super::{
-        receiver::ReceiverInner,
-        state::{LinkFlowState, LinkFlowStateInner, LinkState},
-        ArcReceiverUnsettledMap, CreditMode, ReceiverFlowState, ReceiverLink,
-    };
     use crate::{
-        control::SessionControl, endpoint::OutputHandle, link::LinkFrame, link::LinkRelay,
+        control::SessionControl,
+        endpoint::{AttachmentId, OutputAttachment},
+        link::LinkFrame,
+        link::LinkRelay,
     };
 
     /// Drive the peer side of a §2.6.6 simultaneous-detach race, for either
@@ -960,6 +1084,9 @@ pub(crate) mod test_util {
         loop {
             tokio::select! {
                 ctrl = session_rx.recv() => match ctrl {
+                    Some(SessionControl::GetIncomingWindow(responder)) => {
+                        let _ = responder.send(16);
+                    }
                     Some(SessionControl::AllocateLink {
                         link_relay,
                         responder,
@@ -969,24 +1096,27 @@ pub(crate) mod test_util {
                             LinkRelay::Sender { tx, .. } => tx,
                             LinkRelay::Receiver { tx, .. } => tx,
                         };
-                        let _ = responder.send(Ok(OutputHandle(1)));
+                        let _ = responder.send(Ok(OutputAttachment::for_tests(1)));
                     }
                     Some(_) => {}
                     None => break,
                 },
                 frame = outgoing_rx.recv() => match frame {
-                    Some(LinkFrame::Detach(detach)) => {
+                    Some(LinkFrame::Detach(detach, _)) => {
                         detaches += 1;
                         // First detach: the peer does the mirror action, so
                         // reply with the opposite `closed`. Second: the reply
                         // to the closing detach we sent after reattaching.
                         let closed = if detaches == 1 { !detach.closed } else { true };
                         let _ = incoming_tx
-                            .send(LinkFrame::Detach(Detach {
-                                handle: Handle(0),
-                                closed,
-                                error: None,
-                            }))
+                            .send(LinkFrame::Detach(
+                                Detach {
+                                    handle: Handle(0),
+                                    closed,
+                                    error: None,
+                                },
+                                AttachmentId::allocate(),
+                            ))
                             .await;
                         if detaches >= 2 {
                             break;
@@ -1004,66 +1134,57 @@ pub(crate) mod test_util {
 
         (saw_attach, detaches)
     }
-
-    /// A receiver link flow state with the given initial link credit.
-    pub(crate) fn make_flow_state(link_credit: u32) -> ReceiverFlowState {
-        Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
-            initial_delivery_count: 0,
-            delivery_count: 0,
-            link_credit,
-            available: 0,
-            drain: false,
-            properties: None,
-        }))
+    /// Drive exact end handshakes, including an already-detached endpoint.
+    pub(crate) async fn drive_exact_end(
+        mut control: mpsc::Receiver<SessionControl>,
+        mut outgoing: mpsc::Receiver<LinkFrame>,
+        mut incoming: mpsc::Sender<LinkFrame>,
+        peer_attach: Attach,
+        mut at_attach: impl FnMut(),
+        mut at_close: impl FnMut() -> Option<fe2o3_amqp_types::definitions::Error>,
+    ) -> usize {
+        let mut attached = false;
+        let mut detaches = 0;
+        loop {
+            tokio::select! {
+                next=control.recv()=>match next {
+                    Some(SessionControl::GetIncomingWindow(reply))=>{reply.send(16).unwrap();},
+                    Some(SessionControl::AllocateLink { link_relay,responder,.. })=>{
+                        incoming=match link_relay { LinkRelay::Sender{tx,..}|LinkRelay::Receiver{tx,..}=>tx };
+                        responder.send(Ok(OutputAttachment::for_tests(7))).unwrap();
+                    }
+                    Some(_) => {},
+                    None=>panic!("native session disappeared before end completed"),
+                },
+                frame=outgoing.recv()=>match frame.expect("owned outgoing link queue") {
+                    LinkFrame::Attach(attach)=>{
+                        assert!(attach.unsettled.is_none());
+                        assert!(!attach.incomplete_unsettled);
+                        at_attach();attached=true;
+                        incoming.send(LinkFrame::Attach(peer_attach.clone())).await.unwrap();
+                        if peer_attach.incomplete_unsettled {return detaches;}
+                    }
+                    LinkFrame::Detach(detach,_)=>{
+                        detaches+=1;
+                        let error=if attached {
+                            assert!(detach.closed);assert_eq!(detach.handle,7u32.into());
+                            at_close()
+                        } else {None};
+                        incoming.send(LinkFrame::Detach(Detach {handle:peer_attach.handle.clone(),
+                            closed:attached || !detach.closed,error},AttachmentId::allocate())).await.unwrap();
+                        if attached {return detaches;}
+                    }
+                    frame=>panic!("unexpected work in close-only exchange: {frame:?}"),
+                },
+            }
+        }
     }
 
-    /// A receiver endpoint (attached, with a local handle) and its channels,
-    /// for link/receiver unit tests. Returns the endpoint plus the session,
-    /// outgoing, and incoming channel ends.
-    pub(crate) fn make_receiver_inner_with_channels(
-        max_frame_size: usize,
-    ) -> (
-        ReceiverInner<ReceiverLink<Target>>,
-        mpsc::Receiver<SessionControl>,
-        mpsc::Receiver<LinkFrame>,
-        mpsc::Sender<LinkFrame>,
-    ) {
-        let (session_tx, session_rx) = mpsc::channel::<SessionControl>(16);
-        let (outgoing_tx, outgoing_rx) = mpsc::channel::<LinkFrame>(16);
-        let (incoming_tx, incoming_rx) = mpsc::channel::<LinkFrame>(16);
-        let unsettled: ArcReceiverUnsettledMap = Arc::new(RwLock::new(None));
-        let link = ReceiverLink::<Target> {
-            role: PhantomData,
-            local_state: LinkState::Attached,
-            name: String::from("test-receiver"),
-            output_handle: Some(OutputHandle(0)),
-            input_handle: None,
-            snd_settle_mode: SenderSettleMode::Mixed,
-            rcv_settle_mode: ReceiverSettleMode::First,
-            source: None,
-            target: None,
-            max_message_size: 0,
-            offered_capabilities: None,
-            desired_capabilities: None,
-            flow_state: make_flow_state(200),
-            unsettled,
-            session_stop_reason: Arc::new(OnceLock::new()),
-            max_frame_size,
-            verify_incoming_source: true,
-            verify_incoming_target: true,
-        };
-        let inner = ReceiverInner {
-            link,
-            buffer_size: 16,
-            credit_mode: CreditMode::Auto(200),
-            processed: Arc::new(AtomicU32::new(0)),
-            auto_accept: false,
-            session: session_tx,
-            outgoing: outgoing_tx,
-            incoming: incoming_rx,
-            incomplete_transfer: None,
-        };
-        (inner, session_rx, outgoing_rx, incoming_tx)
+    pub(crate) struct CorrelationGuard(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CorrelationGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1099,5 +1220,479 @@ mod tests {
 
         notified.await;
         handle.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod incoming_identity_tests {
+    use super::*;
+    use crate::link::state::LinkFlowStateInner;
+    fn transfer() -> Transfer {
+        serde_amqp::from_slice(&[0, 0x53, 0x14, 0xc0, 7, 4, 0x43, 0x43, 0xa0, 1, 0x55, 0x43])
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn unsettled_receiver_relay_caps_count_and_bytes_before_forwarding() {
+        for limits in [UnsettledLimits::new(1, 128), UnsettledLimits::new(10, 2)] {
+            let (tx, mut frames) = mpsc::channel(8);
+            let store = Arc::new(unsettled_store::Store::new(None, Some(limits)).unwrap());
+            let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                initial_delivery_count: 0,
+                delivery_count: 0,
+                link_credit: 10,
+                available: 0,
+                drain: false,
+                properties: None,
+            }));
+            let mut relay =
+                LinkRelay::new_receiver(tx, flow, store.clone(), ReceiverSettleMode::Second)
+                    .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+            let mut frame = transfer();
+            frame.more = false;
+            let first = relay
+                .on_incoming_transfer(frame.clone(), Payload::new(), None)
+                .await;
+            if limits.max_bytes == 2 {
+                assert!(matches!(
+                    first,
+                    Err(LinkRelayError::UnsettledCapacityExceeded(_))
+                ));
+            } else {
+                first.unwrap();
+                frames.try_recv().unwrap();
+                frame.delivery_id = Some(1);
+                frame.delivery_tag = Some(vec![2].into());
+                let result = relay
+                    .on_incoming_transfer(frame, Payload::new(), None)
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(LinkRelayError::UnsettledCapacityExceeded(_))
+                ));
+            }
+            assert!(frames.try_recv().is_err());
+            assert_eq!(store.usage(), (0, 0));
+            assert!(store.check().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn second_settlement_waits_for_a_terminal_peer_outcome() {
+        let (tx, _rx) = mpsc::channel(8);
+        let (reply, mut outcome) = oneshot::channel();
+        let tag: DeliveryTag = vec![1].into();
+        let mut messages = UnsettledMap::new();
+        messages.insert(
+            tag.clone(),
+            UnsettledMessage::new(Payload::new(), None, 0, reply),
+        );
+        let unsettled = Arc::new(unsettled_store::Store::new(Some(messages), None).unwrap());
+        let flow = Arc::new(LinkFlowState::sender(state::LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 1,
+            available: 0,
+            drain: false,
+            properties: None,
+        }));
+        let mut relay = LinkRelay::new_sender(
+            tx,
+            Producer::new(Arc::new(tokio::sync::Notify::new()), flow),
+            unsettled.clone(),
+        )
+        .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+        if let LinkRelay::Sender {
+            receiver_settle_mode,
+            ..
+        } = &mut relay
+        {
+            *receiver_settle_mode = ReceiverSettleMode::Second;
+        }
+        let received = fe2o3_amqp_types::messaging::Received {
+            section_number: 1,
+            section_offset: 0,
+        };
+        assert!(!relay
+            .on_incoming_disposition(Role::Receiver, false, Some(received.into()), tag.clone())
+            .unwrap());
+        assert!(matches!(
+            outcome.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(unsettled.read().as_ref().unwrap().contains_key(&tag));
+        assert!(relay
+            .on_incoming_disposition(
+                Role::Receiver,
+                false,
+                Some(fe2o3_amqp_types::messaging::Accepted {}.into()),
+                tag
+            )
+            .unwrap());
+        assert!(matches!(
+            outcome.await.unwrap(),
+            Ok(Some(DeliveryState::Accepted(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn settlement_before_application_decode_and_fragment_continuations_use_one_identity() {
+        for mode in [ReceiverSettleMode::First, ReceiverSettleMode::Second] {
+            let (tx, mut input) = mpsc::channel(8);
+            let unsettled = Arc::new(unsettled_store::Store::new(None, None).unwrap());
+            let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+                initial_delivery_count: 0,
+                delivery_count: 0,
+                link_credit: 4,
+                available: 0,
+                drain: false,
+                properties: None,
+            }));
+            let mut relay = LinkRelay::new_receiver(tx, flow, unsettled.clone(), mode)
+                .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+            let mut first = transfer();
+            first.more = true;
+            let tag = first.delivery_tag.clone().unwrap();
+            assert_eq!(
+                relay
+                    .on_incoming_transfer(first.clone(), Payload::new(), None)
+                    .await
+                    .unwrap(),
+                Some((0, tag.clone()))
+            );
+            assert!(unsettled.read().as_ref().unwrap().contains_key(&tag));
+            assert!(!relay
+                .on_incoming_disposition(Role::Sender, true, None, tag.clone())
+                .unwrap());
+            assert!(!unsettled.read().as_ref().unwrap().contains_key(&tag));
+            let mut next = first.clone();
+            next.delivery_id = None;
+            next.delivery_tag = None;
+            next.message_format = None;
+            assert_eq!(
+                relay
+                    .on_incoming_transfer(next.clone(), Payload::new(), None)
+                    .await
+                    .unwrap(),
+                None
+            );
+            next.more = false;
+            assert_eq!(
+                relay
+                    .on_incoming_transfer(next, Payload::new(), None)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(!unsettled.read().as_ref().unwrap().contains_key(&tag));
+            first.delivery_id = Some(1);
+            first.delivery_tag = Some(vec![0x56].into());
+            first.more = false;
+            assert_eq!(
+                relay
+                    .on_incoming_transfer(first, Payload::new(), None)
+                    .await
+                    .unwrap(),
+                Some((1, vec![0x56].into()))
+            );
+            assert!(matches!(
+                input.recv().await.unwrap(),
+                LinkFrame::Transfer { .. }
+            ));
+        }
+    }
+    #[test]
+    fn completed_decode_never_recreates_a_delivery_settled_before_application_read() {
+        use crate::endpoint::ReceiverLink as _;
+        for settled in [false, true] {
+            let map = Arc::new(unsettled_store::Store::new(None, None).unwrap());
+            let tag = transfer().delivery_tag.unwrap();
+            if !settled {
+                map.insert(tag.clone(), receiver_delivery::ReceiverDelivery::new(None))
+                    .unwrap();
+            }
+            let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+                initial_delivery_count: 0,
+                delivery_count: 0,
+                link_credit: 4,
+                available: 0,
+                drain: false,
+                properties: None,
+            }));
+            let mut link = Receiver::builder()
+                .name("race")
+                .source("source")
+                .target("target")
+                .receiver_settle_mode(ReceiverSettleMode::Second)
+                .create_link(
+                    map.clone(),
+                    crate::endpoint::OutputAttachment::for_tests(0),
+                    flow,
+                    Arc::new(OnceLock::new()),
+                    65532,
+                );
+            link.local_state = LinkState::Attached;
+            let delivery: Delivery<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>> = link
+                .on_complete_transfer(
+                    transfer(),
+                    Payload::from_static(&[0, 0x53, 0x77, 0x40]),
+                    1,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(delivery.delivery_tag(), &tag);
+            assert_eq!(
+                map.read().as_ref().is_some_and(|m| m.contains_key(&tag)),
+                !settled
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod detach_admission_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn attached_link() -> ReceiverLink<fe2o3_amqp_types::messaging::Target> {
+        let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 1,
+            available: 0,
+            drain: false,
+            properties: None,
+        }));
+        let mut link = Receiver::builder()
+            .name("detach-admission")
+            .source("source")
+            .target("target")
+            .create_link(
+                Arc::new(unsettled_store::Store::new(None, None).unwrap()),
+                crate::endpoint::OutputAttachment::for_tests(7),
+                flow,
+                Arc::new(OnceLock::new()),
+                65532,
+            );
+        link.local_state = LinkState::Attached;
+        link.operation_dispatch = Some(Arc::new(AtomicBool::new(false)));
+        link
+    }
+
+    #[tokio::test]
+    async fn rejected_detach_preserves_state_handle_and_session_stop_reason() {
+        for closed in [false, true] {
+            for stopped in [false, true] {
+                let mut link = attached_link();
+                if stopped {
+                    link.session_stop_reason
+                        .set(SessionStopReason::RemoteEnded)
+                        .unwrap();
+                }
+                let (writer, receiver) = crate::session::transfer_queue::channel(
+                    1,
+                    crate::session::transfer_queue::Routes::new(
+                        crate::session::transfer_queue::Routes::DEFAULT,
+                    ),
+                );
+                drop(receiver);
+                let error = link.send_detach(&writer, closed, None).await.unwrap_err();
+                if stopped {
+                    assert!(matches!(
+                        error,
+                        DetachError::SessionStopped(SessionStopReason::RemoteEnded)
+                    ));
+                } else {
+                    assert!(matches!(error, DetachError::IllegalState));
+                }
+                assert!(matches!(link.local_state, LinkState::Attached));
+                assert_eq!(link.output_handle.as_ref().unwrap().handle.0, 7);
+                assert!(!link
+                    .operation_dispatch
+                    .as_ref()
+                    .unwrap()
+                    .load(Ordering::Acquire));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_detach_commits_one_frame_and_one_state_transition() {
+        for closed in [false, true] {
+            let mut link = attached_link();
+            let (writer, mut receiver) = crate::session::transfer_queue::channel(
+                2,
+                crate::session::transfer_queue::Routes::new(
+                    crate::session::transfer_queue::Routes::DEFAULT,
+                ),
+            );
+            link.send_detach(&writer, closed, None).await.unwrap();
+            if closed {
+                assert!(matches!(link.local_state, LinkState::CloseSent));
+                assert_eq!(link.output_handle.as_ref().unwrap().handle.0, 7);
+            } else {
+                assert!(matches!(link.local_state, LinkState::DetachSent));
+                assert_eq!(link.output_handle.as_ref().unwrap().handle.0, 7);
+            }
+            assert!(link
+                .operation_dispatch
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire));
+            let LinkFrame::Detach(detach, _) = receiver.try_recv().unwrap() else {
+                panic!("expected Detach");
+            };
+            assert_eq!(detach.handle, 7u32.into());
+            assert_eq!(detach.closed, closed);
+            assert!(matches!(
+                link.send_detach(&writer, closed, None).await,
+                Err(DetachError::IllegalState)
+            ));
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(link.output_handle.as_ref().unwrap().handle.0, 7);
+        }
+    }
+    fn cap_control_relay_store() -> ArcReceiverUnsettledMap {
+        Arc::new(unsettled_store::Store::new(None, Some(UnsettledLimits::new(1, 4096))).unwrap())
+    }
+    fn cap_control_exhaust_relay(
+        store: &unsettled_store::Store<receiver_delivery::ReceiverDelivery>,
+    ) -> UnsettledCapacityExceeded {
+        let tag = store
+            .read()
+            .as_ref()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let state = fe2o3_amqp_types::messaging::Rejected {
+            error: Some(definitions::Error::new(
+                definitions::AmqpError::InternalError,
+                Some("x".repeat(8192)),
+                None,
+            )),
+        };
+        store
+            .update(&tag, |entry| entry.remote_state(Some(state.into())))
+            .unwrap_err()
+    }
+    #[tokio::test]
+    async fn cap_control_relay_transfer_wait_keeps_capacity_cause() {
+        let store = cap_control_relay_store();
+        let link = attached_link();
+        let attachment = crate::endpoint::OutputAttachment::for_tests(0);
+        let (tx, _frames) = mpsc::channel(1);
+        tx.try_send(LinkFrame::Flow(LinkFlow::default(), attachment.id))
+            .unwrap();
+        let mut relay = LinkRelay::new_receiver(
+            tx,
+            link.flow_state.clone(),
+            store.clone(),
+            ReceiverSettleMode::Second,
+        )
+        .with_output_handle(attachment);
+        let performative = Transfer {
+            handle: definitions::Handle(0),
+            delivery_id: Some(0),
+            delivery_tag: Some(vec![1].into()),
+            message_format: Some(0),
+            settled: Some(false),
+            more: false,
+            rcv_settle_mode: None,
+            state: None,
+            resume: false,
+            aborted: false,
+            batchable: false,
+        };
+        assert!(
+            cap_control_observe_relay(
+                &store,
+                relay.on_incoming_transfer(performative, Payload::new(), None)
+            )
+            .await
+        );
+    }
+    async fn cap_control_observe_relay<T, E: std::error::Error + 'static>(
+        store: &unsettled_store::Store<receiver_delivery::ReceiverDelivery>,
+        operation: impl std::future::Future<Output = Result<T, E>>,
+    ) -> bool {
+        let mut waiting = Box::pin(operation);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let cause = cap_control_exhaust_relay(store);
+        match futures_util::poll!(&mut waiting) {
+            std::task::Poll::Ready(Err(error)) => {
+                matches!((&error as &dyn std::error::Error).downcast_ref::<LinkRelayError>(), Some(LinkRelayError::UnsettledCapacityExceeded(error)) if *error == cause)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/detached_peer.rs"]
+mod detached_peer;
+#[cfg(test)]
+#[path = "../../tests/support/interrupted_resume.rs"]
+mod interrupted_resume;
+#[cfg(test)]
+mod cleanup_capacity_tests {
+    use super::{
+        delivery::UnsettledMessage,
+        interrupted_resume::{CapConstructors, CapState},
+        receiver_delivery::ReceiverDelivery,
+    };
+    use crate::{Payload, Receiver, Sender};
+
+    // Invoke the real Store admission entry at the peer gate. Keeping this
+    // trigger inside the crate avoids a test hook in the native public API.
+    fn sender_cap(sender: &Sender) -> CapState {
+        let store = sender.inner.link.unsettled.clone();
+        let retained = store.clone();
+        CapState {
+            exhaust: Box::new(move || {
+                let (tx, _outcome) = crate::completion::channel();
+                assert!(store
+                    .register(
+                        vec![2].into(),
+                        UnsettledMessage::new(Payload::from(vec![0; 8192]), None, 0, tx)
+                    )
+                    .is_err());
+            }),
+            check: Box::new(move || {
+                assert!(retained.check().is_err());
+            }),
+        }
+    }
+    fn receiver_cap(receiver: &Receiver) -> CapState {
+        let store = receiver.inner.link.unsettled.clone();
+        let retained = store.clone();
+        CapState {
+            exhaust: Box::new(move || {
+                let state = fe2o3_amqp_types::messaging::Rejected {
+                    error: Some(fe2o3_amqp_types::definitions::Error::new(
+                        fe2o3_amqp_types::definitions::AmqpError::InternalError,
+                        Some("x".repeat(8192)),
+                        None,
+                    )),
+                };
+                assert!(store
+                    .insert(vec![2].into(), ReceiverDelivery::new(Some(state.into())))
+                    .is_err());
+            }),
+            check: Box::new(move || {
+                assert!(retained.check().is_err());
+            }),
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn admitted_resume_cleanup_outlives_interrupt_and_cap() {
+        super::interrupted_resume::run(Some(CapConstructors {
+            sender: sender_cap,
+            receiver: receiver_cap,
+        }))
+        .await;
     }
 }

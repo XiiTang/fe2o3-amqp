@@ -1,6 +1,5 @@
 //! Session Listener
 
-
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -9,25 +8,25 @@ use fe2o3_amqp_types::{
     performatives::{Attach, Begin, Detach, Disposition, End, Flow, Transfer},
     states::SessionState,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::{
     connection::{AllocSessionError, ConnectionStopReason},
     control::{ConnectionControl, SessionControl},
     endpoint::{
-        self, IncomingChannel, InputHandle, LinkFlow, OutgoingChannel, OutputHandle, Session,
+        self, AttachmentId, IncomingChannel, InputHandle, LinkFlow, OutgoingChannel,
+        OutputAttachment, Session,
     },
     link::{LinkFrame, LinkRelay, SessionStopReason},
     session::{
         self,
         engine::SessionEngine,
-        frame::{SessionFrame, SessionIncomingItem, SessionOutgoingItem},
         error::{
             connection_stop_reason_or_closed, AllocLinkError, BeginError, Error, SessionInnerError,
         },
-        SessionHandle,
-        DEFAULT_SESSION_CONTROL_BUFFER_SIZE,
+        frame::{SessionFrame, SessionOutgoingItem},
+        SessionHandle, DEFAULT_SESSION_CONTROL_BUFFER_SIZE,
     },
     util::Initialized,
     Payload,
@@ -37,10 +36,9 @@ use super::{builder::Builder, IncomingSession, ListenerConnectionHandle};
 
 cfg_transaction! {
     use fe2o3_amqp_types::{messaging::Accepted, transaction::TransactionError};
-    
+
     use crate::transaction::{manager::TransactionManager, session::TxnSession, AllocTxnIdError};
 }
-
 
 /// An empty marker trait that acts as a constraint for session engine
 pub trait ListenerSessionEndpoint {}
@@ -69,8 +67,14 @@ pub(crate) async fn allocate_incoming_link(
     link_relay: LinkRelay<()>,
     input_handle: InputHandle,
     session_stop_reason: &Arc<OnceLock<SessionStopReason>>,
-) -> Result<OutputHandle, AllocLinkError> {
-    let (responder, resp_rx) = oneshot::channel();
+) -> Result<OutputAttachment, AllocLinkError> {
+    let sink =
+        crate::completion::CompletionSink::<Result<u32, AllocLinkError>>::current().map(|sink| {
+            sink.map_input(|result: Result<OutputAttachment, AllocLinkError>| {
+                result.map(|attachment| attachment.handle.0)
+            })
+        });
+    let (responder, resp_rx) = crate::completion::channel_with(sink);
 
     let reason = || match session_stop_reason.get() {
         Some(reason) => reason.clone(),
@@ -168,13 +172,13 @@ impl SessionAcceptor {
         async fn launch_listener_session_engine<R>(
             &self,
             listener_session: ListenerSession,
-            _control_link_outgoing: &mpsc::Sender<LinkFrame>,
+            _control_link_outgoing: &crate::session::transfer_queue::Sender,
             connection: &crate::connection::ConnectionHandle<R>,
             _session_control_tx: &mpsc::Sender<SessionControl>,
             session_control_rx: mpsc::Receiver<SessionControl>,
             incoming: mpsc::Receiver<SessionFrame>,
             outgoing_link_frames: mpsc::Receiver<LinkFrame>,
-        ) -> Result<(JoinHandle<()>, oneshot::Receiver<Result<(), Error>>), BeginError> {
+        ) -> Result<(JoinHandle<()>, crate::util::engine_outcome::EngineOutcome<Error>), BeginError> {
             let engine = SessionEngine::begin_listener_session(
                 connection.control.clone(),
                 listener_session,
@@ -193,13 +197,13 @@ impl SessionAcceptor {
         async fn launch_listener_session_engine<R>(
             &self,
             listener_session: ListenerSession,
-            control_link_outgoing: &mpsc::Sender<LinkFrame>,
+            control_link_outgoing: &crate::session::transfer_queue::Sender,
             connection: &crate::connection::ConnectionHandle<R>,
             session_control_tx: &mpsc::Sender<SessionControl>,
             session_control_rx: mpsc::Receiver<SessionControl>,
             incoming: mpsc::Receiver<SessionFrame>,
             outgoing_link_frames: mpsc::Receiver<LinkFrame>,
-        ) -> Result<(JoinHandle<()>, oneshot::Receiver<Result<(), Error>>), BeginError> {
+        ) -> Result<(JoinHandle<()>, crate::util::engine_outcome::EngineOutcome<Error>), BeginError> {
             match self.0.control_link_acceptor.clone() {
                 Some(control_link_acceptor) => {
                     let txn_manager =
@@ -210,7 +214,7 @@ impl SessionAcceptor {
                         txn_manager,
                         max_frame_size: connection.max_frame_size(),
                     };
-    
+
                     let engine = SessionEngine::begin_listener_session(
                         connection.control.clone(),
                         listener_session,
@@ -247,7 +251,10 @@ impl SessionAcceptor {
         let local_state = SessionState::Unmapped;
         let (session_control_tx, session_control_rx) =
             mpsc::channel::<SessionControl>(DEFAULT_SESSION_CONTROL_BUFFER_SIZE);
-        let (outgoing_tx, outgoing_rx) = mpsc::channel(self.0.buffer_size);
+        let (outgoing_tx, outgoing_rx) = crate::session::transfer_queue::channel(
+            self.0.buffer_size,
+            crate::session::transfer_queue::Routes::new(self.0.delivery_route_maximum),
+        );
         let (link_listener_tx, link_listener_rx) = mpsc::channel(self.0.buffer_size);
 
         // If the connection engine pre-allocated the session relay (to handle
@@ -263,7 +270,7 @@ impl SessionAcceptor {
                 let outgoing_channel = match connection.allocate_session(incoming_tx).await {
                     Ok(channel) => channel,
                     Err(error) => match error {
-                        AllocSessionError::ChannelMaxReached => {
+                        AllocSessionError::ChannelMaxReached { maximum } => {
                             let error = definitions::Error::new(
                                 ConnectionError::FramingError,
                                 "Exceeding channel-max".to_string(),
@@ -279,7 +286,7 @@ impl SessionAcceptor {
                                     ))
                                 })?;
 
-                            return Err(BeginError::LocalChannelMaxReached);
+                            return Err(BeginError::LocalChannelMaxReached { maximum });
                         }
                         other => return Err(other.into()),
                     },
@@ -292,10 +299,11 @@ impl SessionAcceptor {
         // publishes the reason on the session at exit, and the handle (and the
         // links attached through it) read the same cell via a clone.
         let max_frame_size = connection.max_frame_size();
-        let mut session = self.0.clone().into_session(
+        let mut session = self.0.clone().into_session_with_routes(
             outgoing_channel,
             local_state,
             connection.connection_stop_reason.clone(),
+            outgoing_tx.routes(),
         );
         let session_stop_reason = session.session_stop_reason().clone();
         session.on_incoming_begin(
@@ -323,6 +331,7 @@ impl SessionAcceptor {
 
         let handle = SessionHandle {
             is_ended: false,
+            engine_joined: false,
             control: session_control_tx,
             engine_handle,
             outcome,
@@ -340,47 +349,15 @@ impl SessionAcceptor {
         &self,
         connection: &mut ListenerConnectionHandle,
     ) -> Result<ListenerSessionHandle, BeginError> {
-        let incoming_session = connection
-            .next_incoming_session()
-            .await
-            .ok_or(BeginError::ConnectionStopped(connection_stop_reason_or_closed(
-                &connection.connection_stop_reason,
-            )))?;
+        let incoming_session =
+            connection
+                .next_incoming_session()
+                .await
+                .ok_or(BeginError::ConnectionStopped(
+                    connection_stop_reason_or_closed(&connection.connection_stop_reason),
+                ))?;
         self.accept_incoming_session(incoming_session, connection)
             .await
-    }
-}
-
-impl<S> SessionEngine<S>
-where
-    S: ListenerSessionEndpoint + endpoint::SessionEndpoint,
-    BeginError: From<S::BeginError>,
-{
-    #[allow(clippy::too_many_arguments)]
-    pub async fn begin_listener_session(
-        conn_control: mpsc::Sender<ConnectionControl>,
-        session: S,
-        control: mpsc::Receiver<SessionControl>,
-        incoming: mpsc::Receiver<SessionIncomingItem>,
-        outgoing: mpsc::Sender<SessionFrame>,
-        outgoing_link_frames: mpsc::Receiver<LinkFrame>,
-    ) -> Result<Self, BeginError> {
-        #[cfg(feature = "tracing")]
-        tracing::trace!("Instantiating session engine");
-        #[cfg(feature = "log")]
-        log::trace!("Instantiating session engine");
-        let mut engine = Self {
-            conn_control,
-            session,
-            control,
-            incoming,
-            outgoing,
-            outgoing_link_frames,
-        };
-
-        // send a begin
-        engine.session.send_begin(&engine.outgoing).await?;
-        Ok(engine)
     }
 }
 
@@ -408,6 +385,14 @@ impl endpoint::Session for ListenerSession {
         self.session.local_state()
     }
 
+    fn report_unsettled_capacity(&self, cause: &crate::link::UnsettledCapacityExceeded) {
+        self.session.report_unsettled_capacity(cause)
+    }
+
+    fn report_result(&self, result: &Result<(), crate::session::error::SessionInnerError>) {
+        self.session.report_result(result)
+    }
+
     fn set_session_stop_reason(&mut self, reason: SessionStopReason) {
         self.session.set_session_stop_reason(reason)
     }
@@ -428,7 +413,7 @@ impl endpoint::Session for ListenerSession {
         &mut self,
         link_name: String,
         link_handle: Option<LinkRelay<()>>,
-    ) -> Result<OutputHandle, Self::AllocError> {
+    ) -> Result<OutputAttachment, Self::AllocError> {
         self.session.allocate_link(link_name, link_handle)
     }
 
@@ -437,9 +422,10 @@ impl endpoint::Session for ListenerSession {
         link_name: String,
         link_handle: LinkRelay<()>,
         input_handle: InputHandle,
-    ) -> Result<OutputHandle, Self::AllocError> {
-        let output_handle = self.session
-            .allocate_incoming_link(link_name, link_handle, input_handle.clone())?;
+    ) -> Result<OutputAttachment, Self::AllocError> {
+        let output_handle =
+            self.session
+                .allocate_incoming_link(link_name, link_handle, input_handle.clone())?;
 
         // Replay any buffered link-level Flow frames that arrived before this
         // link handle was registered (due to pipelining).
@@ -457,7 +443,7 @@ impl endpoint::Session for ListenerSession {
                             output_handle: ref oh,
                             ..
                         } => {
-                            let _echo = flow_state.state.on_incoming_flow(flow, oh.clone());
+                            let _echo = flow_state.state.on_incoming_flow(flow, oh.handle.clone());
                             flow_state.notifier.notify_waiters();
                         }
                         LinkRelay::Receiver {
@@ -465,7 +451,7 @@ impl endpoint::Session for ListenerSession {
                             output_handle: ref oh,
                             ..
                         } => {
-                            let _echo = flow_state.on_incoming_flow(flow, oh.clone());
+                            let _echo = flow_state.on_incoming_flow(flow, oh.handle.clone());
                         }
                     }
                 }
@@ -475,8 +461,12 @@ impl endpoint::Session for ListenerSession {
         Ok(output_handle)
     }
 
-    fn deallocate_link(&mut self, output_handle: OutputHandle) -> bool {
-        self.session.deallocate_link(output_handle)
+    fn deallocate_link(&mut self, attachment: &OutputAttachment) -> bool {
+        self.session.deallocate_link(attachment)
+    }
+
+    fn retire_link_allocation(&mut self, attachment: &OutputAttachment) -> bool {
+        self.session.retire_link_allocation(attachment)
     }
 
     fn on_incoming_begin(
@@ -503,10 +493,7 @@ impl endpoint::Session for ListenerSession {
                     }
 
                     let input_handle = attach.handle.clone().into(); // handle is just a wrapper around u32
-                    relay
-                        .send(LinkFrame::Attach(attach))
-                        .await
-                        .map_err(|_| SessionInnerError::UnattachedHandle)?;
+                    relay.send(LinkFrame::Attach(attach)).await?;
                     self.session
                         .link_by_input_handle
                         .insert(input_handle, relay);
@@ -570,6 +557,10 @@ impl endpoint::Session for ListenerSession {
         }
     }
 
+    fn on_refused_incoming_transfer(&mut self) {
+        self.session.on_refused_incoming_transfer();
+    }
+
     async fn on_incoming_transfer(
         &mut self,
         transfer: Transfer,
@@ -590,14 +581,14 @@ impl endpoint::Session for ListenerSession {
     fn on_incoming_disposition(
         &mut self,
         disposition: Disposition,
-    ) -> Result<Option<Vec<Disposition>>, Self::Error> {
+    ) -> Result<Option<crate::session::DispositionEchoes>, Self::Error> {
         self.session.on_incoming_disposition(disposition)
     }
 
     async fn on_incoming_detach(
         &mut self,
         detach: Detach,
-    ) -> Result<Option<Detach>, Self::Error> {
+    ) -> Result<Option<(Detach, AttachmentId)>, Self::Error> {
         self.session.on_incoming_detach(detach).await
     }
 
@@ -630,8 +621,16 @@ impl endpoint::Session for ListenerSession {
         self.session.on_outgoing_attach(attach)
     }
 
-    fn on_outgoing_flow(&mut self, flow: LinkFlow) -> Result<SessionFrame, Self::Error> {
-        self.session.on_outgoing_flow(flow)
+    fn on_outgoing_flow(
+        &mut self,
+        flow: LinkFlow,
+        attachment: AttachmentId,
+    ) -> Result<Option<SessionFrame>, Self::Error> {
+        self.session.on_outgoing_flow(flow, attachment)
+    }
+
+    fn receive_window(&self) -> &Arc<crate::session::receive_window::ReceiveWindow> {
+        self.session.receive_window()
     }
 
     fn maybe_outgoing_session_flow(&mut self) -> Option<SessionOutgoingItem> {
@@ -641,23 +640,32 @@ impl endpoint::Session for ListenerSession {
     fn on_outgoing_transfer(
         &mut self,
         input_handle: InputHandle,
+        attachment: AttachmentId,
         transfer: Transfer,
         payload: Payload,
-        is_first: bool,
+        queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     ) -> Result<Option<SessionOutgoingItem>, Self::Error> {
         self.session
-            .on_outgoing_transfer(input_handle, transfer, payload, is_first)
+            .on_outgoing_transfer(input_handle, attachment, transfer, payload, queue_slot)
     }
 
     fn on_outgoing_disposition(
         &mut self,
         disposition: Disposition,
+        attachment: Option<AttachmentId>,
     ) -> Result<SessionFrame, Self::Error> {
-        self.session.on_outgoing_disposition(disposition)
+        self.session
+            .on_outgoing_disposition(disposition, attachment)
     }
 
-    fn on_outgoing_detach(&mut self, detach: Detach, expects_echo: bool) -> Option<SessionFrame> {
-        self.session.on_outgoing_detach(detach, expects_echo)
+    fn on_outgoing_detach(
+        &mut self,
+        detach: Detach,
+        attachment: AttachmentId,
+        expects_echo: bool,
+    ) -> Option<SessionFrame> {
+        self.session
+            .on_outgoing_detach(detach, attachment, expects_echo)
     }
 }
 
@@ -670,8 +678,8 @@ cfg_transaction! {
             Err(AllocTxnIdError::NotImplemented)
         }
     }
-    
-    
+
+
     impl endpoint::HandleDischarge for ListenerSession {
         async fn commit_transaction(
             &mut self,
@@ -680,7 +688,7 @@ cfg_transaction! {
             // FIXME: This should be impossible
             Ok(Err(TransactionError::UnknownId))
         }
-    
+
         fn rollback_transaction(
             &mut self,
             _txn_id: fe2o3_amqp_types::transaction::TransactionId,

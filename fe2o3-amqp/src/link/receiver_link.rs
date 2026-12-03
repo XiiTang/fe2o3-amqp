@@ -4,27 +4,13 @@ use fe2o3_amqp_types::{
     definitions::{Fields, Handle},
     messaging::{message::DecodeIntoMessage, FromBody},
 };
-use serde_amqp::format_code::EncodingCodes;
 
 use crate::{
     endpoint::LinkExt,
-    util::{is_consecutive, AsByteIterator, IntoReader, Sealed},
+    util::{is_consecutive, AsByteIterator, Sealed},
 };
 
 use super::{delivery::DeliveryInfo, *};
-
-pub(crate) const DESCRIBED_TYPE: u8 = EncodingCodes::DescribedType as u8;
-pub(crate) const SMALL_ULONG_TYPE: u8 = EncodingCodes::SmallUlong as u8;
-pub(crate) const ULONG_TYPE: u8 = EncodingCodes::Ulong as u8;
-pub(crate) const HEADER_CODE: u8 = 0x70;
-pub(crate) const DELIV_ANNOT_CODE: u8 = 0x71;
-pub(crate) const MSG_ANNOT_CODE: u8 = 0x72;
-pub(crate) const PROP_CODE: u8 = 0x73;
-pub(crate) const APP_PROP_CODE: u8 = 0x74;
-pub(crate) const DATA_CODE: u8 = 0x75;
-pub(crate) const AMQP_SEQ_CODE: u8 = 0x76;
-pub(crate) const AMQP_VAL_CODE: u8 = 0x77;
-pub(crate) const FOOTER_CODE: u8 = 0x78;
 
 impl<Tar> endpoint::ReceiverLink for ReceiverLink<Tar>
 where
@@ -44,26 +30,37 @@ where
     /// This is cancel safe because it only `.await` on sending over a `tokio::mpsc::Sender`
     async fn send_flow(
         &self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         link_credit: Option<u32>,
         drain: Option<bool>,
         echo: bool,
         include_properties: bool,
     ) -> Result<(), Self::FlowError> {
-        let handle = self
-            .output_handle
-            .clone()
-            .ok_or(Self::FlowError::IllegalState)?
-            .into();
+        let unsettled = self.unsettled.clone();
+        unsettled
+            .until_terminated(async {
+                self.unsettled.check()?;
+                let attachment = self
+                    .output_handle
+                    .clone()
+                    .ok_or(Self::FlowError::IllegalState)?;
 
-        let flow = self.get_link_flow(handle, link_credit, drain, echo, include_properties);
-        writer
-            .send(LinkFrame::Flow(flow))
-            .await // cancel safe
-            .map_err(|_| match self.session_stop_reason.get() {
-                Some(reason) => Self::FlowError::SessionStopped(reason.clone()),
-                None => Self::FlowError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+                let flow = self.get_link_flow(
+                    attachment.handle.into(),
+                    link_credit,
+                    drain,
+                    echo,
+                    include_properties,
+                );
+                writer
+                    .send(LinkFrame::Flow(flow, attachment.id))
+                    .await // cancel safe
+                    .map_err(|_| match self.session_stop_reason.get() {
+                        Some(reason) => Self::FlowError::SessionStopped(reason.clone()),
+                        None => Self::FlowError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+                    })
             })
+            .await?
     }
 
     fn on_transfer_state(
@@ -75,31 +72,11 @@ where
         let delivery_tag = delivery_tag
             .as_ref()
             .ok_or(Self::TransferError::DeliveryTagIsNone)?;
-        let mut guard = self.unsettled.write();
-        let map = guard.get_or_insert(OrderedMap::new());
-
         if matches!(settled, Some(true)) {
-            // FIXME: Simply remove from the unsettled map?
-            let _ = map.swap_remove(delivery_tag);
+            self.unsettled.remove(delivery_tag);
         } else {
-            // If a terminal state is already achieved, cannot send any further
-            let value = map.get_mut(delivery_tag);
-            match value {
-                Some(val) => {
-                    match val.as_ref().map(|v| v.is_terminal()) {
-                        Some(true) => {
-                            // Note that if the transfer performative (or an earlier disposition performative referring to the
-                            //     delivery) indicates that the delivery has attained a terminal state, then no future transfer or
-                            //     disposition sent by the sender can alter that terminal state.
-                            return Ok(());
-                        }
-                        _ => *val = Some(state),
-                    }
-                }
-                None => {
-                    map.insert(delivery_tag.clone(), Some(state));
-                }
-            }
+            self.unsettled
+                .update(delivery_tag, |entry| entry.remote_state(Some(state)))?;
         }
         Ok(())
     }
@@ -109,7 +86,7 @@ where
         delivery_tag: DeliveryTag,
         section_number: u32,
         section_offset: u64,
-    ) {
+    ) -> Result<(), Self::TransferError> {
         // link-credit is defined as
         // "The current maximum number of messages that can be handled
         // at the receiver endpoint of the link"
@@ -120,16 +97,12 @@ where
             section_offset,
         });
 
-        {
-            let mut guard = self.unsettled.write();
-            // The same key may be writter multiple times
-            let _ = guard
-                .get_or_insert(OrderedMap::new())
-                .insert(delivery_tag, Some(state));
-        }
+        self.unsettled
+            .update(&delivery_tag, |entry| entry.received(state, false))?;
+        Ok(())
     }
 
-    fn on_complete_transfer<'a, T, P>(
+    fn on_complete_transfer<T, P>(
         &mut self,
         transfer: Transfer,
         payload: P,
@@ -138,10 +111,11 @@ where
     ) -> Result<Delivery<T>, Self::TransferError>
     where
         for<'de> T: FromBody<'de> + Send,
-        P: IntoReader<'a> + AsByteIterator + Send + 'a,
+        P: AsByteIterator + Send,
     {
         match self.local_state {
-            LinkState::Attached | LinkState::IncompleteAttachExchanged => {}
+            LinkState::Attached | LinkState::IncompleteAttachExchanged | LinkState::DetachSent => {}
+            LinkState::CloseSent if self.output_handle.is_some() => {}
             _ => return Err(ReceiverTransferError::IllegalState),
         }
 
@@ -151,7 +125,13 @@ where
 
         // This only takes care of whether the message is considered
         // sett
-        let settled_by_sender = transfer.settled.unwrap_or(false);
+        let settled_by_sender = transfer.settled.unwrap_or(false)
+            || !transfer.delivery_tag.as_ref().is_some_and(|tag| {
+                self.unsettled
+                    .read()
+                    .as_ref()
+                    .is_some_and(|map| map.contains_key(tag))
+            });
         let delivery_id = transfer
             .delivery_id
             .ok_or(Self::TransferError::DeliveryIdIsNone)?;
@@ -159,11 +139,23 @@ where
             .delivery_tag
             .ok_or(Self::TransferError::DeliveryTagIsNone)?;
         let message_format = transfer.message_format;
+        let output = self
+            .output_handle
+            .as_ref()
+            .ok_or(ReceiverTransferError::IllegalState)?;
+        let attachment = output.id;
+        let link_output_handle = output.handle.clone().into();
+        let identity = std::sync::Arc::new(());
+        let delivery_tag = std::sync::Arc::new(delivery_tag);
 
+        let encoded: Vec<u8> = payload.as_byte_iterator().copied().collect();
+        let admission = fe2o3_amqp_types::messaging::message::admission::validate(&encoded);
         let (result, mode) = if settled_by_sender {
             // If the message is pre-settled, there is no need to
             // add to the unsettled map and no need to reply to the Sender
-            let result = T::decode_message_from_reader(payload.into_reader());
+            let result = admission.and_then(|_| {
+                T::decode_message_from_reader(serde_amqp::read::SliceReader::new(&encoded))
+            });
             (result, None)
         } else {
             // If the message is being sent settled by the sender, the value of this
@@ -182,7 +174,9 @@ where
                 None => None,
             };
 
-            let result = T::decode_message_from_reader(payload.into_reader());
+            let result = admission.and_then(|_| {
+                T::decode_message_from_reader(serde_amqp::read::SliceReader::new(&encoded))
+            });
 
             let state = DeliveryState::Received(Received {
                 section_number, // What is section number?
@@ -198,13 +192,18 @@ where
             // Mode Second doesn't automatically send back a disposition
             // (ie. thus doesn't call `link.dispose()`) and thus need to manually
             // set the delivery state
-            {
-                let mut lock = self.unsettled.write();
-                // There may be records of incomplete delivery
-                let _ = lock
-                    .get_or_insert(OrderedMap::new())
-                    .insert(delivery_tag.clone(), Some(state));
-            }
+            self.unsettled.update(&delivery_tag, |current| {
+                current.received(state, result.is_ok());
+                current.resumed = false;
+                current.info = Some(DeliveryInfo {
+                    identity: identity.clone(),
+                    attachment,
+                    delivery_id,
+                    delivery_tag: delivery_tag.clone(),
+                    rcv_settle_mode: mode.clone(),
+                    _sealed: Sealed {},
+                });
+            })?;
             (result, mode)
         };
 
@@ -212,6 +211,8 @@ where
             Ok(message) => message,
             Err(source) => {
                 let info = DeliveryInfo {
+                    identity: identity.clone(),
+                    attachment,
                     delivery_id,
                     delivery_tag,
                     rcv_settle_mode: mode,
@@ -221,13 +222,9 @@ where
             }
         };
 
-        let link_output_handle = self
-            .output_handle
-            .clone()
-            .ok_or(ReceiverTransferError::IllegalState)?
-            .into();
-
         let delivery = Delivery {
+            identity,
+            attachment,
             link_output_handle,
             delivery_id,
             delivery_tag,
@@ -242,102 +239,142 @@ where
     /// This is cancel safe because it only `.await` on sending over `tokio::mpsc::Sender`
     async fn dispose(
         &self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         delivery_info: DeliveryInfo,
         settled: Option<bool>,
         state: DeliveryState,
         batchable: bool,
     ) -> Result<(), Self::DispositionError> {
-        let settled = settled.unwrap_or({
-            match delivery_info
-                .rcv_settle_mode
-                .as_ref()
-                .unwrap_or(&self.rcv_settle_mode)
-            {
-                ReceiverSettleMode::First => {
-                    // If first, this indicates that the receiver MUST settle
-                    // the delivery once it has arrived without waiting
-                    // for the sender to settle first.
+        let unsettled = self.unsettled.clone();
+        unsettled
+            .until_terminated(async {
+                let settled = settled.unwrap_or({
+                    match delivery_info
+                        .rcv_settle_mode
+                        .as_ref()
+                        .unwrap_or(&self.rcv_settle_mode)
+                    {
+                        ReceiverSettleMode::First => {
+                            // If first, this indicates that the receiver MUST settle
+                            // the delivery once it has arrived without waiting
+                            // for the sender to settle first.
 
-                    // The delivery is not inserted into unsettled map if in First mode
-                    true
+                            // The delivery is not inserted into unsettled map if in First mode
+                            true
+                        }
+                        ReceiverSettleMode::Second => {
+                            // If second, this indicates that the receiver MUST NOT settle until sending
+                            // its disposition to the sender and receiving a settled disposition from
+                            // the sender.
+                            false
+                        }
+                    }
+                });
+
+                let disposition = Disposition {
+                    role: Role::Receiver,
+                    first: delivery_info.delivery_id,
+                    last: None,
+                    settled,
+                    state: Some(state),
+                    batchable,
+                };
+                let unsettled_state = self.unsettled.dispose_checked(
+                    &delivery_info,
+                    settled,
+                    disposition.state.as_ref().expect("local disposition state"),
+                    || self.check_control(&disposition),
+                )?;
+                if unsettled_state.is_some() {
+                    let frame = LinkFrame::Disposition(disposition, delivery_info.attachment);
+                    writer
+                        .send(frame)
+                        .await // cancel safe
+                        .map_err(|_| match self.session_stop_reason.get() {
+                            Some(reason) => Self::DispositionError::SessionStopped(reason.clone()),
+                            None => Self::DispositionError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+                        })?;
                 }
-                ReceiverSettleMode::Second => {
-                    // If second, this indicates that the receiver MUST NOT settle until sending
-                    // its disposition to the sender and receiving a settled disposition from
-                    // the sender.
-                    false
-                }
-            }
-        });
 
-        let unsettled_state = if settled {
-            let mut lock = self.unsettled.write();
-            lock.as_mut()
-                .and_then(|map| map.swap_remove(&delivery_info.delivery_tag))
-        } else {
-            let mut lock = self.unsettled.write();
-            // If the key is present in the map, the old value will be returned, which
-            // we don't really need
-            lock.get_or_insert(OrderedMap::new())
-                .insert(delivery_info.delivery_tag.clone(), Some(state.clone()))
-        };
-
-        // Only dispose if message is found in unsettled map
-        if unsettled_state.is_some() {
-            let disposition = Disposition {
-                role: Role::Receiver,
-                first: delivery_info.delivery_id,
-                last: None,
-                settled,
-                state: Some(state),
-                batchable,
-            };
-            let frame = LinkFrame::Disposition(disposition);
-            writer
-                .send(frame)
-                .await // cancel safe
-                .map_err(|_| match self.session_stop_reason.get() {
-                    Some(reason) => Self::DispositionError::SessionStopped(reason.clone()),
-                    None => Self::DispositionError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                })?;
-        }
-
-        Ok(())
+                Ok(())
+            })
+            .await?
     }
 
     /// This is cancel safe because all internal `.await` points are cancel safe
     async fn dispose_all(
         &self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         mut delivery_infos: Vec<DeliveryInfo>,
         settled: Option<bool>,
         state: DeliveryState,
         batchable: bool,
     ) -> Result<(), Self::DispositionError> {
-        // sorting before filtering may be more cache/branch-prediction friendly?
-        delivery_infos.sort_by_key(|left| left.delivery_id);
-        {
-            let reader = self.unsettled.read();
-            delivery_infos.retain(|info| {
-                reader
-                    .as_ref()
-                    .map(|m| m.contains_key(&info.delivery_tag))
-                    .unwrap_or(false)
-            });
-        }
-        let chunk_inds = consecutive_chunk_indices(&delivery_infos);
-
-        let mut prev_ind = 0;
-        for ind in chunk_inds {
-            let slice = &delivery_infos[prev_ind..ind];
-            self.dispose_consecutive(writer, slice, settled, state.clone(), batchable)
-                .await?; // cancel safe
-            prev_ind = ind;
-        }
-        let final_slice = &delivery_infos[prev_ind..];
-        self.dispose_consecutive(writer, final_slice, settled, state, batchable)
-            .await // cancel safe
+        let unsettled = self.unsettled.clone();
+        unsettled
+            .until_terminated(async {
+                self.unsettled.check()?;
+                // sorting before filtering may be more cache/branch-prediction friendly?
+                delivery_infos.sort_by_key(|left| left.delivery_id);
+                {
+                    let reader = self.unsettled.read();
+                    delivery_infos.retain(|info| {
+                        reader
+                            .as_ref()
+                            .map(|m| {
+                                m.get(info.delivery_tag())
+                                    .and_then(|entry| entry.info.as_ref())
+                                    .is_some_and(|current| current.same_delivery(info))
+                            })
+                            .unwrap_or(false)
+                    });
+                }
+                if delivery_infos.is_empty() {
+                    return Ok(());
+                }
+                let chunk_ends = consecutive_chunk_indices(&delivery_infos);
+                let slices = || {
+                    let mut start = 0;
+                    let infos = &delivery_infos;
+                    chunk_ends
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(delivery_infos.len()))
+                        .map(move |end| {
+                            let slice = &infos[start..end];
+                            start = end;
+                            slice
+                        })
+                };
+                let disposition_for = |slice: &[DeliveryInfo]| {
+                    let settled = settled.unwrap_or_else(|| {
+                        matches!(
+                            slice[0]
+                                .rcv_settle_mode
+                                .as_ref()
+                                .unwrap_or(&self.rcv_settle_mode),
+                            ReceiverSettleMode::First
+                        )
+                    });
+                    Disposition {
+                        role: Role::Receiver,
+                        first: slice[0].delivery_id,
+                        last: slice.last().map(|entry| entry.delivery_id),
+                        settled,
+                        state: Some(state.clone()),
+                        batchable,
+                    }
+                };
+                for slice in slices() {
+                    self.check_control(&disposition_for(slice))?;
+                }
+                for slice in slices() {
+                    self.dispose_consecutive(writer, slice, disposition_for(slice))
+                        .await?;
+                }
+                Ok(())
+            })
+            .await?
     }
 }
 
@@ -348,6 +385,7 @@ fn consecutive_chunk_indices(delivery_infos: &[DeliveryInfo]) -> Vec<usize> {
         .filter_map(|(i, infos)| {
             if is_consecutive(&infos[0].delivery_id, &infos[1].delivery_id)
                 && infos[0].rcv_settle_mode == infos[1].rcv_settle_mode
+                && infos[0].attachment == infos[1].attachment
             {
                 None
             } else {
@@ -358,156 +396,63 @@ fn consecutive_chunk_indices(delivery_infos: &[DeliveryInfo]) -> Vec<usize> {
         .collect()
 }
 
-/// Count number of sections in encoded message
-pub(crate) fn count_number_of_sections_and_offset<'a, B>(bytes: B) -> (u32, u64)
-where
-    B: AsByteIterator + 'a,
-{
-    let b0 = bytes.as_byte_iterator();
-    let len = b0.len();
-    let b1 = bytes.as_byte_iterator().skip(1);
-    let b2 = bytes.as_byte_iterator().skip(2);
-    let iter = b0.zip(b1.zip(b2));
-
-    let mut last_pos = 0;
-    let mut section_numbers = 0;
-
-    for (i, (&b0, (&b1, &b2))) in iter.enumerate() {
-        if is_section_header(b0, b1, b2) {
-            section_numbers += 1;
-            last_pos = i;
-        }
-    }
-
-    let offset = len - last_pos;
-    (section_numbers, offset as u64)
-}
-
-pub(crate) fn is_section_header(b0: u8, b1: u8, b2: u8) -> bool {
-    matches!(
-        (b0, b1, b2),
-        (DESCRIBED_TYPE, SMALL_ULONG_TYPE, HEADER_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, DELIV_ANNOT_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, MSG_ANNOT_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, PROP_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, APP_PROP_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, DATA_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, AMQP_SEQ_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, AMQP_VAL_CODE)
-        | (DESCRIBED_TYPE, SMALL_ULONG_TYPE, FOOTER_CODE)
-        // Some implementation may use Ulong for all u64 numbers
-        | (DESCRIBED_TYPE, ULONG_TYPE, HEADER_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, DELIV_ANNOT_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, MSG_ANNOT_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, PROP_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, APP_PROP_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, DATA_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, AMQP_SEQ_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, AMQP_VAL_CODE)
-        | (DESCRIBED_TYPE, ULONG_TYPE, FOOTER_CODE)
-    )
-}
-
-impl ReceiverLink<Target> {
-    cfg_transaction! {
-        /// Set and send flow state
-        pub(crate) fn blocking_send_flow(
-            &mut self,
-            writer: &mpsc::Sender<LinkFrame>,
-            link_credit: Option<u32>,
-            drain: Option<bool>,
-            echo: bool,
-            include_properties: bool,
-        ) -> Result<(), FlowError> {
-            let handle = self
-                .output_handle
-                .clone()
-                .ok_or(FlowError::IllegalState)?
-                .into();
-
-            let flow = self.get_link_flow(handle, link_credit, drain, echo, include_properties);
-            writer
-                .blocking_send(LinkFrame::Flow(flow))
-                .map_err(|_| match self.session_stop_reason.get() {
-                    Some(reason) => FlowError::SessionStopped(reason.clone()),
-                    None => FlowError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                })
-        }
-    }
+/// Derive recovery progress from complete encoded section boundaries.
+pub(crate) fn count_number_of_sections_and_offset(
+    bytes: &[u8],
+) -> Result<(u32, u64), ReceiverTransferError> {
+    fe2o3_amqp_types::messaging::message::admission::prefix_position(bytes)
+        .map_err(ReceiverTransferError::InvalidMessageEncoding)
 }
 
 impl<T> ReceiverLink<T> {
     fn handle_unsettled_in_attach(
         &mut self,
         remote_unsettled: Option<OrderedMap<DeliveryTag, Option<DeliveryState>>>,
-    ) -> ReceiverAttachExchange {
-        let remote_is_empty = match remote_unsettled {
-            Some(map) => map.is_empty(),
-            None => true,
-        };
-
-        // ActiveMQ-Artemis seems like ignores non-empty unsettled from receiver-link
-        if remote_is_empty {
-            return ReceiverAttachExchange::Complete;
-        }
-
-        match self.local_state {
-            LinkState::IncompleteAttachReceived
-            | LinkState::IncompleteAttachSent
-            | LinkState::IncompleteAttachExchanged => ReceiverAttachExchange::IncompleteUnsettled,
-            _ => ReceiverAttachExchange::Resume,
-        }
+        remote_incomplete: bool,
+    ) -> Result<ReceiverAttachExchange, UnsettledCapacityExceeded> {
+        let remote_is_empty = remote_unsettled.as_ref().is_none_or(|map| map.is_empty());
+        self.unsettled.retain(|tag, _| {
+            remote_incomplete
+                || remote_unsettled
+                    .as_ref()
+                    .is_some_and(|map| map.contains_key(tag))
+        });
+        self.unsettled.update_all(|tag, entry| {
+            if let Some(remote) = remote_unsettled.as_ref().and_then(|map| map.get(tag)) {
+                entry.remote_state(remote.clone());
+            }
+        })?;
+        Ok(
+            if remote_incomplete
+                || matches!(
+                    self.local_state,
+                    LinkState::IncompleteAttachReceived
+                        | LinkState::IncompleteAttachSent
+                        | LinkState::IncompleteAttachExchanged
+                )
+            {
+                ReceiverAttachExchange::IncompleteUnsettled
+            } else if remote_is_empty {
+                ReceiverAttachExchange::Complete
+            } else {
+                ReceiverAttachExchange::Resume
+            },
+        )
     }
 
     /// This is cancel safe because it only `.await` on sending over a `tokio::mpsc::Sender`
     async fn dispose_consecutive(
         &self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         consecutive_infos: &[DeliveryInfo],
-        settled: Option<bool>,
-        state: DeliveryState,
-        batchable: bool,
+        disposition: Disposition,
     ) -> Result<(), DispositionError> {
-        // This shouldn't happen but just being cautious
-        if consecutive_infos.is_empty() {
-            return Ok(());
-        }
-
-        let settled = settled.unwrap_or({
-            match consecutive_infos[0]
-                .rcv_settle_mode
-                .as_ref()
-                .unwrap_or(&self.rcv_settle_mode)
-            {
-                ReceiverSettleMode::First => true,
-                ReceiverSettleMode::Second => false,
-            }
-        });
-
-        // TODO: Individually checking whether a delivery is already dropped is probably too heavy?
-        if settled {
-            let mut lock = self.unsettled.write();
-            for info in consecutive_infos {
-                lock.as_mut()
-                    .and_then(|map| map.swap_remove(&info.delivery_tag));
-            }
-        } else {
-            let mut lock = self.unsettled.write();
-            for info in consecutive_infos {
-                lock.get_or_insert(OrderedMap::new())
-                    .insert(info.delivery_tag.clone(), Some(state.clone()));
-            }
-        }
-
-        let disposition = Disposition {
-            role: Role::Receiver,
-            first: consecutive_infos[0].delivery_id,
-            last: consecutive_infos.last().map(|el| el.delivery_id),
-            settled,
-            state: Some(state),
-            batchable,
-        };
-        let frame = LinkFrame::Disposition(disposition);
+        self.unsettled.dispose_many(
+            consecutive_infos,
+            disposition.settled,
+            disposition.state.as_ref().expect("local disposition state"),
+        )?;
+        let frame = LinkFrame::Disposition(disposition, consecutive_infos[0].attachment);
         writer
             .send(frame)
             .await // cancel safe
@@ -642,10 +587,275 @@ where
     type AttachExchange = ReceiverAttachExchange;
     type AttachError = ReceiverAttachError;
 
+    fn attach_frame_size_error(
+        error: &Self::AttachError,
+    ) -> Option<&crate::frames::amqp::FrameSizeExceeded> {
+        match error {
+            ReceiverAttachError::ControlFrameTooLarge(size) => Some(size),
+            _ => None,
+        }
+    }
+
     fn on_incoming_attach(
         &mut self,
-        remote_attach: Attach,
+        attach: Attach,
     ) -> Result<Self::AttachExchange, Self::AttachError> {
+        self.unsettled.check()?;
+        self.accept_attach(attach, AttachPurpose::Ordinary)
+    }
+
+    fn on_incoming_attach_for_close(&mut self, attach: Attach) -> Result<(), Self::AttachError> {
+        match self.accept_attach(attach, AttachPurpose::CloseOnly)? {
+            ReceiverAttachExchange::Complete => Ok(()),
+            _ => Err(ReceiverAttachError::IllegalState),
+        }
+    }
+
+    /// # Cancel safety
+    ///
+    /// This is cancel safe: it only awaits on sending over `tokio::mpsc::Sender`
+    /// (see `send_attach_inner`) and on `tokio::sync::mpsc::Receiver::recv`,
+    /// both of which are cancel safe.
+    async fn send_attach(
+        &mut self,
+        writer: &crate::session::transfer_queue::Sender,
+        is_reattaching: bool,
+    ) -> Result<(), Self::AttachError> {
+        let unsettled = self.unsettled.clone();
+        unsettled
+            .until_terminated(async {
+                self.send_attach_inner(writer, is_reattaching, &AttachPurpose::Ordinary)
+                    .await?;
+                Ok(())
+            })
+            .await?
+    }
+}
+
+impl<T> endpoint::Link for ReceiverLink<T> where
+    T: Into<TargetArchetype>
+        + TryFrom<TargetArchetype>
+        + VerifyTargetArchetype
+        + Clone
+        + Send
+        + Sync
+{
+}
+
+impl<T> endpoint::LinkExt for ReceiverLink<T>
+where
+    T: Into<TargetArchetype>
+        + TryFrom<TargetArchetype>
+        + VerifyTargetArchetype
+        + Clone
+        + Send
+        + Sync,
+{
+    type FlowState = ReceiverFlowState;
+    type UnsettledEntry = receiver_delivery::ReceiverDelivery;
+    type Unsettled = ArcReceiverUnsettledMap;
+    type Target = T;
+
+    fn local_state(&self) -> &LinkState {
+        &self.local_state
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn output_handle_mut(&mut self) -> &mut Option<crate::endpoint::OutputAttachment> {
+        &mut self.output_handle
+    }
+
+    fn session_stop_reason(&self) -> &Arc<OnceLock<SessionStopReason>> {
+        &self.session_stop_reason
+    }
+
+    fn flow_state(&self) -> &Self::FlowState {
+        &self.flow_state
+    }
+
+    fn unsettled(&self) -> &Self::Unsettled {
+        &self.unsettled
+    }
+
+    fn rcv_settle_mode(&self) -> &ReceiverSettleMode {
+        &self.rcv_settle_mode
+    }
+
+    fn max_message_size(&self) -> Option<u64> {
+        match self.max_message_size {
+            0 => None,
+            _ => Some(self.max_message_size),
+        }
+    }
+
+    fn properties<F, O>(&self, op: F) -> O
+    where
+        F: FnOnce(&Option<Fields>) -> O,
+    {
+        let guard = self.flow_state.lock.read();
+        op(&guard.properties)
+    }
+
+    fn properties_mut<F, O>(&self, op: F) -> O
+    where
+        F: FnOnce(&mut Option<Fields>) -> O,
+    {
+        let mut guard = self.flow_state.lock.write();
+        op(&mut guard.properties)
+    }
+
+    /// # Cancel safety
+    ///
+    /// This is cancel safe: it only awaits on sending over `tokio::mpsc::Sender`
+    /// and on `tokio::sync::mpsc::Receiver::recv`, both of which are cancel safe.
+    async fn exchange_attach(
+        &mut self,
+        writer: &crate::session::transfer_queue::Sender,
+        reader: &mut mpsc::Receiver<LinkFrame>,
+        is_reattaching: bool,
+    ) -> Result<Self::AttachExchange, Self::AttachError> {
+        let unsettled = self.unsettled.clone();
+        unsettled
+            .until_terminated(self.exchange_attach_inner(
+                writer,
+                reader,
+                is_reattaching,
+                AttachPurpose::Ordinary,
+            ))
+            .await?
+    }
+
+    async fn exchange_attach_for_close(
+        &mut self,
+        writer: &crate::session::transfer_queue::Sender,
+        reader: &mut mpsc::Receiver<LinkFrame>,
+    ) -> Result<(), Self::AttachError> {
+        match self
+            .exchange_attach_inner(writer, reader, true, AttachPurpose::CloseOnly)
+            .await?
+        {
+            ReceiverAttachExchange::Complete => Ok(()),
+            _ => Err(ReceiverAttachError::IllegalState),
+        }
+    }
+
+    async fn handle_attach_error(
+        &mut self,
+        attach_error: ReceiverAttachError,
+        writer: &crate::session::transfer_queue::Sender,
+        reader: &mut mpsc::Receiver<LinkFrame>,
+        session: &mpsc::Sender<SessionControl>,
+    ) -> ReceiverAttachError {
+        // The refusal itself, before this link's own closing Detach or End.
+        if let Some(report) = &self.attach_refused {
+            (report.0)(&attach_error);
+        }
+        match attach_error {
+            ReceiverAttachError::ControlFrameTooLarge(_) => {
+                self.retire_unadvertised_attach(session).await;
+                attach_error
+            }
+            // Errors that indicate failed attachment
+            ReceiverAttachError::SessionStopped(_)
+            | ReceiverAttachError::IllegalState
+            | ReceiverAttachError::NonAttachFrameReceived
+            | ReceiverAttachError::ExpectImmediateDetach
+            | ReceiverAttachError::RemoteClosedWithError(_) => attach_error,
+
+            ReceiverAttachError::DuplicatedLinkName => {
+                let error = definitions::Error::new(
+                    SessionError::HandleInUse,
+                    "Link name is in use".to_string(),
+                    None,
+                );
+                session
+                    .send(SessionControl::End(Some(error)))
+                    .await
+                    .map(|_| attach_error)
+                    .unwrap_or(match self.session_stop_reason.get() {
+                        Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
+                        None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+                    })
+            }
+
+            // ReceiverAttachError::SndSettleModeNotSupported
+            ReceiverAttachError::IncomingSourceIsNone => {
+                // Just send detach immediately
+                let err = self
+                    .send_detach(writer, true, None)
+                    .await
+                    .map(|_| attach_error)
+                    .unwrap_or(match self.session_stop_reason.get() {
+                        Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
+                        None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+                    });
+                recv_detach(self, reader, err).await
+            }
+
+            ReceiverAttachError::CoordinatorIsNotImplemented
+            | ReceiverAttachError::InitialDeliveryCountIsNone
+            | ReceiverAttachError::SourceAddressIsNoneWhenDynamicIsTrue
+            | ReceiverAttachError::TargetAddressIsSomeWhenDynamicIsTrue
+            | ReceiverAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse => {
+                match (&attach_error).try_into() {
+                    Ok(error) => match self.send_detach(writer, true, Some(error)).await {
+                        Ok(_) => recv_detach(self, reader, attach_error).await,
+                        Err(_) => match self.session_stop_reason.get() {
+                            Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
+                            None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+                        },
+                    },
+                    Err(_) => attach_error,
+                }
+            }
+            _ => attach_error,
+        }
+    }
+}
+
+async fn recv_detach<T>(
+    link: &mut ReceiverLink<T>,
+    reader: &mut mpsc::Receiver<LinkFrame>,
+    err: ReceiverAttachError,
+) -> ReceiverAttachError
+where
+    T: Into<TargetArchetype>
+        + TryFrom<TargetArchetype>
+        + VerifyTargetArchetype
+        + Clone
+        + Send
+        + Sync,
+{
+    match reader.recv().await {
+        Some(LinkFrame::Detach(remote_detach, _)) => match link.on_detach_reply(remote_detach) {
+            Ok(_) => err,
+            Err(detach_error) => detach_error.try_into().unwrap_or(err),
+        },
+        Some(_) => ReceiverAttachError::NonAttachFrameReceived,
+        None => match link.session_stop_reason.get() {
+            Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
+            None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+        },
+    }
+}
+
+impl<T> ReceiverLink<T>
+where
+    T: Into<TargetArchetype>
+        + TryFrom<TargetArchetype>
+        + VerifyTargetArchetype
+        + Clone
+        + Send
+        + Sync,
+{
+    fn accept_attach(
+        &mut self,
+        remote_attach: Attach,
+        purpose: AttachPurpose,
+    ) -> Result<ReceiverAttachExchange, ReceiverAttachError> {
         use self::source::VerifySource;
 
         match (&self.local_state, remote_attach.incomplete_unsettled) {
@@ -741,111 +951,40 @@ where
             });
         }
 
-        // Ok(Self::AttachExchange::Complete)
-        Ok(self.handle_unsettled_in_attach(remote_attach.unsettled))
-    }
-
-    /// # Cancel safety
-    ///
-    /// This is cancel safe: it only awaits on sending over `tokio::mpsc::Sender`
-    /// (see `send_attach_inner`) and on `tokio::sync::mpsc::Receiver::recv`,
-    /// both of which are cancel safe.
-    async fn send_attach(
-        &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
-        is_reattaching: bool,
-    ) -> Result<(), Self::AttachError> {
-        self.send_attach_inner(writer, is_reattaching).await?;
-        Ok(())
-    }
-}
-
-impl<T> endpoint::Link for ReceiverLink<T> where
-    T: Into<TargetArchetype>
-        + TryFrom<TargetArchetype>
-        + VerifyTargetArchetype
-        + Clone
-        + Send
-        + Sync
-{
-}
-
-impl<T> endpoint::LinkExt for ReceiverLink<T>
-where
-    T: Into<TargetArchetype>
-        + TryFrom<TargetArchetype>
-        + VerifyTargetArchetype
-        + Clone
-        + Send
-        + Sync,
-{
-    type FlowState = ReceiverFlowState;
-    type Unsettled = ArcReceiverUnsettledMap;
-    type Target = T;
-
-    fn local_state(&self) -> &LinkState {
-        &self.local_state
-    }
-
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn output_handle_mut(&mut self) -> &mut Option<OutputHandle> {
-        &mut self.output_handle
-    }
-
-    fn session_stop_reason(&self) -> &Arc<OnceLock<SessionStopReason>> {
-        &self.session_stop_reason
-    }
-
-    fn flow_state(&self) -> &Self::FlowState {
-        &self.flow_state
-    }
-
-    fn unsettled(&self) -> &Self::Unsettled {
-        &self.unsettled
-    }
-
-    fn rcv_settle_mode(&self) -> &ReceiverSettleMode {
-        &self.rcv_settle_mode
-    }
-
-    fn max_message_size(&self) -> Option<u64> {
-        match self.max_message_size {
-            0 => None,
-            _ => Some(self.max_message_size),
+        if matches!(purpose, AttachPurpose::CloseOnly) {
+            if remote_attach.incomplete_unsettled
+                || matches!(
+                    self.local_state,
+                    LinkState::IncompleteAttachSent
+                        | LinkState::IncompleteAttachReceived
+                        | LinkState::IncompleteAttachExchanged
+                )
+            {
+                return Err(ReceiverAttachError::IllegalState);
+            }
+            return Ok(ReceiverAttachExchange::Complete);
         }
+
+        // The outbound Attach has been sent. A local size refusal must leave
+        // the original delivery identities untouched.
+        self.unsettled.update_all(|_, entry| {
+            entry.info = None;
+            entry.resumed = false;
+        })?;
+        self.handle_unsettled_in_attach(remote_attach.unsettled, remote_attach.incomplete_unsettled)
+            .map_err(Into::into)
     }
 
-    fn properties<F, O>(&self, op: F) -> O
-    where
-        F: FnOnce(&Option<Fields>) -> O,
-    {
-        let guard = self.flow_state.lock.read();
-        op(&guard.properties)
-    }
-
-    fn properties_mut<F, O>(&self, op: F) -> O
-    where
-        F: FnOnce(&mut Option<Fields>) -> O,
-    {
-        let mut guard = self.flow_state.lock.write();
-        op(&mut guard.properties)
-    }
-
-    /// # Cancel safety
-    ///
-    /// This is cancel safe: it only awaits on sending over `tokio::mpsc::Sender`
-    /// and on `tokio::sync::mpsc::Receiver::recv`, both of which are cancel safe.
-    async fn exchange_attach(
+    async fn exchange_attach_inner(
         &mut self,
-        writer: &mpsc::Sender<LinkFrame>,
+        writer: &crate::session::transfer_queue::Sender,
         reader: &mut mpsc::Receiver<LinkFrame>,
         is_reattaching: bool,
-    ) -> Result<Self::AttachExchange, ReceiverAttachError> {
+        purpose: AttachPurpose,
+    ) -> Result<ReceiverAttachExchange, ReceiverAttachError> {
         // Send out local attach
-        self.send_attach(writer, is_reattaching).await?;
+        self.send_attach_inner(writer, is_reattaching, &purpose)
+            .await?;
 
         // Wait for remote attach
         let remote_attach = match reader
@@ -859,98 +998,15 @@ where
             _ => return Err(ReceiverAttachError::NonAttachFrameReceived),
         };
 
-        self.on_incoming_attach(remote_attach)
-    }
-
-    async fn handle_attach_error(
-        &mut self,
-        attach_error: ReceiverAttachError,
-        writer: &mpsc::Sender<LinkFrame>,
-        reader: &mut mpsc::Receiver<LinkFrame>,
-        session: &mpsc::Sender<SessionControl>,
-    ) -> ReceiverAttachError {
-        match attach_error {
-            // Errors that indicate failed attachment
-            ReceiverAttachError::SessionStopped(_)
-            | ReceiverAttachError::IllegalState
-            | ReceiverAttachError::NonAttachFrameReceived
-            | ReceiverAttachError::ExpectImmediateDetach
-            | ReceiverAttachError::RemoteClosedWithError(_) => attach_error,
-
-            ReceiverAttachError::DuplicatedLinkName => {
-                let error = definitions::Error::new(
-                    SessionError::HandleInUse,
-                    "Link name is in use".to_string(),
-                    None,
-                );
-                session
-                    .send(SessionControl::End(Some(error)))
-                    .await
-                    .map(|_| attach_error)
-                    .unwrap_or(match self.session_stop_reason.get() {
-                        Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
-                        None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                    })
+        match purpose {
+            AttachPurpose::Ordinary => {
+                endpoint::LinkAttach::on_incoming_attach(self, remote_attach)
             }
-
-            // ReceiverAttachError::SndSettleModeNotSupported
-            ReceiverAttachError::IncomingSourceIsNone => {
-                // Just send detach immediately
-                let err = self
-                    .send_detach(writer, true, None)
-                    .await
-                    .map(|_| attach_error)
-                    .unwrap_or(match self.session_stop_reason.get() {
-                        Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
-                        None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                    });
-                recv_detach(self, reader, err).await
+            AttachPurpose::CloseOnly => {
+                endpoint::LinkAttach::on_incoming_attach_for_close(self, remote_attach)?;
+                Ok(ReceiverAttachExchange::Complete)
             }
-
-            ReceiverAttachError::CoordinatorIsNotImplemented
-            | ReceiverAttachError::InitialDeliveryCountIsNone
-            | ReceiverAttachError::SourceAddressIsNoneWhenDynamicIsTrue
-            | ReceiverAttachError::TargetAddressIsSomeWhenDynamicIsTrue
-            | ReceiverAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse => {
-                match (&attach_error).try_into() {
-                    Ok(error) => match self.send_detach(writer, true, Some(error)).await {
-                        Ok(_) => recv_detach(self, reader, attach_error).await,
-                        Err(_) => match self.session_stop_reason.get() {
-                            Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
-                            None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                        },
-                    },
-                    Err(_) => attach_error,
-                }
-            }
-            _ => attach_error,
         }
-    }
-}
-
-async fn recv_detach<T>(
-    link: &mut ReceiverLink<T>,
-    reader: &mut mpsc::Receiver<LinkFrame>,
-    err: ReceiverAttachError,
-) -> ReceiverAttachError
-where
-    T: Into<TargetArchetype>
-        + TryFrom<TargetArchetype>
-        + VerifyTargetArchetype
-        + Clone
-        + Send
-        + Sync,
-{
-    match reader.recv().await {
-        Some(LinkFrame::Detach(remote_detach)) => match link.on_detach_reply(remote_detach) {
-            Ok(_) => err,
-            Err(detach_error) => detach_error.try_into().unwrap_or(err),
-        },
-        Some(_) => ReceiverAttachError::NonAttachFrameReceived,
-        None => match link.session_stop_reason.get() {
-            Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
-            None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-        },
     }
 }
 
@@ -968,6 +1024,161 @@ mod tests {
     use crate::link::receiver_link::count_number_of_sections_and_offset;
 
     use super::is_consecutive;
+
+    #[test]
+    fn attach_reduces_only_unsettled_entries_to_fit_the_wire() {
+        use super::*;
+
+        let mut local = OrderedMap::new();
+        let tag = DeliveryTag::from(vec![1; 600]);
+        local.insert(tag, receiver_delivery::ReceiverDelivery::new(None));
+        let store = Arc::new(unsettled_store::Store::new(Some(local), None).unwrap());
+        let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 1,
+            available: 0,
+            drain: false,
+            properties: None,
+        }));
+        let mut link = Receiver::builder()
+            .name("resume")
+            .source("source")
+            .target("target")
+            .create_link(
+                store.clone(),
+                crate::endpoint::OutputAttachment::for_tests(0),
+                flow,
+                Arc::new(OnceLock::new()),
+                508,
+            );
+        let handle = link.output_handle.as_ref().unwrap().handle.clone();
+        let attach = link.as_checked_attach(handle.clone(), false).unwrap();
+        assert!(attach.incomplete_unsettled);
+        assert!(attach.unsettled.unwrap().is_empty());
+        assert_eq!(store.usage().0, 1);
+
+        link.name = "x".repeat(600);
+        assert!(matches!(
+            link.as_checked_attach(handle, false),
+            Err(super::super::SendAttachErrorKind::ControlFrameTooLarge(size))
+                if size.maximum == 512 && size.observed > 512
+        ));
+        assert_eq!(store.usage().0, 1);
+    }
+
+    #[test]
+    fn recovery_reconciles_only_complete_peer_maps_and_preserves_local_progress() {
+        use super::*;
+        for incomplete in [false, true] {
+            let known: DeliveryTag = vec![1].into();
+            let absent: DeliveryTag = vec![2].into();
+            let unknown: DeliveryTag = vec![3].into();
+            let mut local = OrderedMap::new();
+            for tag in [&known, &absent] {
+                let mut entry = receiver_delivery::ReceiverDelivery::new(None);
+                entry.received(
+                    fe2o3_amqp_types::messaging::Received {
+                        section_number: 1,
+                        section_offset: 0,
+                    }
+                    .into(),
+                    true,
+                );
+                local.insert(tag.clone(), entry);
+            }
+            let map = Arc::new(unsettled_store::Store::new(Some(local), None).unwrap());
+            let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+                initial_delivery_count: 0,
+                delivery_count: 0,
+                link_credit: 1,
+                available: 0,
+                drain: false,
+                properties: None,
+            }));
+            let mut link = Receiver::builder()
+                .name("resume")
+                .source("source")
+                .target("target")
+                .create_link(
+                    map.clone(),
+                    crate::endpoint::OutputAttachment::for_tests(0),
+                    flow,
+                    Arc::new(OnceLock::new()),
+                    65532,
+                );
+            link.local_state = LinkState::Attached;
+            let mut peer = OrderedMap::new();
+            peer.insert(
+                known.clone(),
+                Some(fe2o3_amqp_types::messaging::Accepted {}.into()),
+            );
+            peer.insert(unknown.clone(), None);
+            let result = link
+                .handle_unsettled_in_attach(Some(peer), incomplete)
+                .unwrap();
+            assert_eq!(
+                matches!(result, ReceiverAttachExchange::IncompleteUnsettled),
+                incomplete
+            );
+            let guard = map.read();
+            let local = guard.as_ref().unwrap();
+            assert_eq!(local.contains_key(&absent), incomplete);
+            assert!(!local.contains_key(&unknown));
+            assert!(local.get(&known).unwrap().received);
+            assert!(matches!(
+                local.get(&known).unwrap().local,
+                Some(DeliveryState::Received(_))
+            ));
+            assert!(matches!(
+                local.get(&known).unwrap().remote,
+                Some(DeliveryState::Accepted(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn unsettled_recovery_reconciliation_refuses_state_growth() {
+        use super::*;
+        let tag: DeliveryTag = vec![1].into();
+        let mut local = OrderedMap::new();
+        local.insert(tag.clone(), receiver_delivery::ReceiverDelivery::new(None));
+        let store = Arc::new(
+            unsettled_store::Store::new(Some(local), Some(UnsettledLimits::new(2, 32))).unwrap(),
+        );
+        let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 1,
+            available: 0,
+            drain: false,
+            properties: None,
+        }));
+        let mut link = Receiver::builder()
+            .name("resume-cap")
+            .source("source")
+            .target("target")
+            .create_link(
+                store.clone(),
+                crate::endpoint::OutputAttachment::for_tests(0),
+                flow,
+                Arc::new(OnceLock::new()),
+                65532,
+            );
+        let state = fe2o3_amqp_types::messaging::Rejected {
+            error: Some(fe2o3_amqp_types::definitions::Error::new(
+                fe2o3_amqp_types::definitions::AmqpError::InternalError,
+                Some("x".repeat(1024)),
+                None,
+            )),
+        };
+        let mut peer = OrderedMap::new();
+        peer.insert(tag, Some(state.into()));
+        assert!(link.handle_unsettled_in_attach(Some(peer), true).is_err());
+        assert_eq!(store.usage(), (0, 0));
+        store.clear_for_reattach();
+        assert!(store.check().is_err());
+    }
 
     #[test]
     fn test_section_numbers() {
@@ -990,7 +1201,7 @@ mod tests {
         // let mut serializer = serde_amqp::ser::Serializer::new(&mut buf);
         // message.serialize(&mut serializer).unwrap();
         let buf = to_vec(&Serializable(message)).unwrap();
-        let (_nums, _offset) = count_number_of_sections_and_offset(&*buf);
+        let (_nums, _offset) = count_number_of_sections_and_offset(&buf).unwrap();
     }
 
     #[test]

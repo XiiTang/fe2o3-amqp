@@ -10,7 +10,6 @@ use fe2o3_amqp_types::performatives::Close;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::control::ConnectionControl;
@@ -18,7 +17,10 @@ use crate::endpoint::{IncomingChannel, OutgoingChannel};
 use crate::frames::amqp::{self, Frame, FrameBody};
 use crate::session::frame::{SessionFrame, SessionFrameBody};
 use crate::transport::Transport;
-use crate::util::Running;
+use crate::util::{
+    engine_outcome::{EngineOutcome, EngineOutcomeSender},
+    Running,
+};
 use crate::{endpoint, transport, SendBound};
 
 use super::ConnectionStopReason;
@@ -32,6 +34,8 @@ pub(crate) struct ConnectionEngine<Io, C> {
     control: Receiver<ConnectionControl>,
     outgoing_session_frames: Receiver<SessionFrame>,
     heartbeat: HeartBeat,
+    write_pending: bool,
+    retired_allocations: crate::completion::Retired<OutgoingChannel>,
 }
 
 impl<Io, C> ConnectionEngine<Io, C>
@@ -77,8 +81,8 @@ cfg_not_wasm32! {
         ConnectionStateError: From<C::OpenError> + From<C::CloseError>,
         OpenError: From<C::OpenError>,
     {
-        pub fn spawn(self) -> (JoinHandle<()>, oneshot::Receiver<Result<(), Error>>) {
-            let (tx, rx) = oneshot::channel();
+        pub fn spawn(self) -> (JoinHandle<()>, EngineOutcome<Error>) {
+            let (tx, rx) = EngineOutcome::channel();
             let handle = tokio::spawn(self.event_loop(tx));
             (handle, rx)
         }
@@ -99,8 +103,8 @@ cfg_wasm32! {
     {
         pub fn spawn_local(
             self
-        ) -> (JoinHandle<()>, oneshot::Receiver<Result<(), Error>>) {
-            let (tx, rx) = oneshot::channel();
+        ) -> (JoinHandle<()>, EngineOutcome<Error>) {
+            let (tx, rx) = EngineOutcome::channel();
             let handle = tokio::task::spawn_local(self.event_loop(tx));
             (handle, rx)
         }
@@ -108,8 +112,8 @@ cfg_wasm32! {
         pub fn spawn_on_local_set(
             self,
             local_set: &tokio::task::LocalSet,
-        ) -> (JoinHandle<()>, oneshot::Receiver<Result<(), Error>>) {
-            let (tx, rx) = oneshot::channel();
+        ) -> (JoinHandle<()>, EngineOutcome<Error>) {
+            let (tx, rx) = EngineOutcome::channel();
             let handle = local_set.spawn_local(self.event_loop(tx));
             (handle, rx)
         }
@@ -255,34 +259,18 @@ where
             control,
             outgoing_session_frames,
             heartbeat: HeartBeat::never(),
+            write_pending: false,
+            retired_allocations: Default::default(),
         };
 
         match engine.open_inner().await {
             Ok(_) => Ok(engine),
             Err(error) => {
-                match engine.close_connection(None).await {
-                    Ok(_) => Err(error),
-                    Err(error) => match error {
-                        ConnectionInnerError::TransportError(e) => {
-                            Err(OpenError::TransportError(e))
-                        }
-                        ConnectionInnerError::IllegalState => Err(OpenError::IllegalState),
-                        ConnectionInnerError::NotImplemented(e) => {
-                            Err(OpenError::NotImplemented(e))
-                        }
-                        ConnectionInnerError::RemoteClosed => Err(OpenError::RemoteClosed),
-                        ConnectionInnerError::RemoteClosedWithError(e) => {
-                            Err(OpenError::RemoteClosedWithError(e))
-                        }
-                        ConnectionInnerError::NotFound(_) => {
-                            // This will only occur when the remote is trying to send to a session
-                            // which is not supported currently
-                            Err(OpenError::NotImplemented(Some(String::from(
-                                "Pipelined open is not implemented",
-                            ))))
-                        }
-                    },
-                }
+                // The opening's failure is how it ended: what closing the
+                // connection after it meets does not replace it.
+                engine.transport.report_open_failed(&error);
+                let _ = engine.close_connection(None).await;
+                Err(error)
             }
         }
     }
@@ -294,7 +282,10 @@ where
         frame: SessionFrame,
     ) -> Result<(), ConnectionInnerError> {
         match &self.connection.local_state() {
-            ConnectionState::Opened => {}
+            // A peer's session frames can cross our Close (AMQP 1.0
+            // section 2.4.6). Keep receiving until its Close; on_control has
+            // already closed and drained the outgoing queue before our Close.
+            ConnectionState::Opened | ConnectionState::CloseSent => {}
             _ => return Err(ConnectionInnerError::IllegalState),
         };
 
@@ -324,6 +315,18 @@ where
         let Frame { channel, body } = frame;
         let channel = IncomingChannel(channel);
         match body {
+            FrameBody::TransferRefused(_) => {
+                if matches!(self.connection.local_state(), ConnectionState::Opened) {
+                    if let Some(tx) = self.connection.session_tx_by_incoming_channel(channel) {
+                        let _ = tx
+                            .send(SessionFrame::new(
+                                channel,
+                                SessionFrameBody::TransferRefused,
+                            ))
+                            .await;
+                    }
+                }
+            }
             FrameBody::Open(open) => {
                 let remote_idle_timeout = open.idle_time_out;
                 self.connection.on_incoming_open(channel, open)?;
@@ -374,7 +377,13 @@ where
                 self.connection.on_incoming_end(channel, end).await?;
             }
             FrameBody::Close(close) => {
-                let result = self.connection.on_incoming_close(channel, close);
+                let result = self
+                    .connection
+                    .on_incoming_close(channel, close)
+                    .map_err(ConnectionInnerError::from);
+                // The accepted Close, before any queue drain or Close reply.
+                self.transport
+                    .report_connection_ended(result.as_ref().map(|_| ()));
                 if matches!(
                     self.connection.local_state(),
                     ConnectionState::CloseReceived
@@ -411,6 +420,9 @@ where
         tracing::debug!("{}", control);
         #[cfg(feature = "log")]
         log::debug!("{}", control);
+        for channel in self.retired_allocations.take() {
+            self.connection.deallocate_session(channel);
+        }
         match control {
             ConnectionControl::Close(error) => {
                 // Record a locally initiated close with an error before the
@@ -432,9 +444,16 @@ where
             }
             ConnectionControl::AllocateSession { tx, responder } => {
                 let result = self.connection.allocate_session(tx).map_err(Into::into);
-                responder
-                    .send(result)
-                    .map_err(|_| ConnectionInnerError::IllegalState)?;
+                let retired = self.retired_allocations.clone();
+                responder.on_untaken(move |result| {
+                    if let Ok(channel) = result {
+                        retired.push(*channel);
+                    }
+                });
+                let _ = responder.send(result);
+                for channel in self.retired_allocations.take() {
+                    self.connection.deallocate_session(channel);
+                }
             }
             ConnectionControl::DeallocateSession(session_id) => {
                 self.connection.deallocate_session(session_id)
@@ -461,9 +480,14 @@ where
             _ => return Err(ConnectionInnerError::IllegalState),
         }
 
-        let SessionFrame { channel, body } = frame;
+        let SessionFrame {
+            channel,
+            body,
+            queue_slot: _queue_slot,
+        } = frame;
         let channel = OutgoingChannel(channel);
         let frame = match body {
+            SessionFrameBody::TransferRefused => unreachable!("incoming-only refused Transfer"),
             SessionFrameBody::Begin(begin) => self.connection.on_outgoing_begin(channel, begin)?,
             SessionFrameBody::Attach(attach) => Frame::new(channel, FrameBody::Attach(attach)),
             SessionFrameBody::Flow(flow) => Frame::new(channel, FrameBody::Flow(flow)),
@@ -480,6 +504,14 @@ where
             SessionFrameBody::Disposition(disposition) => {
                 Frame::new(channel, FrameBody::Disposition(disposition))
             }
+            SessionFrameBody::DispositionEcho(mut disposition) => {
+                if let Err(transport::Error::FrameSizeExceeded(_)) =
+                    crate::frames::amqp::check_control(&disposition, self.max_frame_size())
+                {
+                    disposition.state = None;
+                }
+                Frame::new(channel, FrameBody::Disposition(disposition))
+            }
             SessionFrameBody::Detach(detach) => Frame::new(channel, FrameBody::Detach(detach)),
             SessionFrameBody::End(end) => self.connection.on_outgoing_end(channel, end)?,
         };
@@ -488,7 +520,11 @@ where
         tracing::trace!(channel = frame.channel, frame = ?frame.body);
         #[cfg(feature = "log")]
         log::trace!("SEND channel = {}, frame = {:?}", frame.channel, frame.body);
-        self.transport.send(frame).await?;
+        // The engine admits one frame, then flushes it concurrently with reads.
+        // `feed` cannot wait on a previous write in the normal event loop because
+        // its outbound branch is disabled until that write has flushed.
+        self.transport.feed(frame).await?;
+        self.write_pending = true;
         Ok(Running::Continue)
     }
 
@@ -501,7 +537,11 @@ where
         }
 
         let frame = Frame::empty();
-        self.transport.send(frame).await?;
+        // The engine admits one frame, then flushes it concurrently with reads.
+        // `feed` cannot wait on a previous write in the normal event loop because
+        // its outbound branch is disabled until that write has flushed.
+        self.transport.feed(frame).await?;
+        self.write_pending = true;
         Ok(Running::Continue)
     }
 
@@ -512,7 +552,9 @@ where
     ) -> Result<Running, ConnectionInnerError> {
         match error {
             ConnectionInnerError::TransportError(_) => Ok(Running::Stop),
-            ConnectionInnerError::IllegalState => {
+            // The stream that ended while the connection was open gets the
+            // Close an illegal state does.
+            ConnectionInnerError::IllegalState | ConnectionInnerError::IncomingClosed => {
                 let error = definitions::Error::new(AmqpError::IllegalState, None, None);
                 self.close_connection(Some(error)).await?;
                 Ok(Running::Stop)
@@ -535,12 +577,25 @@ where
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "Connection::event_loop", skip(self), fields(container_id = %self.connection.local_open().container_id)))]
-    async fn event_loop(mut self, tx: oneshot::Sender<Result<(), Error>>) {
+    async fn event_loop(mut self, tx: EngineOutcomeSender<Error>) {
         let mut outcome = Ok(());
         loop {
             let result = tokio::select! {
-                _ = self.heartbeat.next() => self.on_heartbeat().await,
-                incoming = self.transport.next() => {
+                _ = self.retired_allocations.ready() => {
+                    for channel in self.retired_allocations.take() {
+                        self.connection.deallocate_session(channel);
+                    }
+                    Ok(Running::Continue)
+                },
+                _ = self.heartbeat.next(), if !self.write_pending => self.on_heartbeat().await,
+                progress = self.transport.next_event(self.write_pending) => {
+                    let incoming = match progress {
+                        transport::DuplexEvent::Flushed => {
+                            self.write_pending = false;
+                            continue;
+                        }
+                        transport::DuplexEvent::Incoming(incoming) => incoming,
+                    };
                     let result = match incoming {
                         Some(incoming) => {
                             match incoming {
@@ -562,7 +617,7 @@ where
                                 | ConnectionState::OpenSent
                                 | ConnectionState::Opened
                                 | ConnectionState::CloseReceived
-                                | ConnectionState::CloseSent => Err(ConnectionInnerError::IllegalState),
+                                | ConnectionState::CloseSent => Err(ConnectionInnerError::IncomingClosed),
                                 ConnectionState::ClosePipe
                                 | ConnectionState::Discarding
                                 | ConnectionState::End => Ok(Running::Stop),
@@ -617,7 +672,7 @@ where
                         }
                     }
                 },
-                frame = self.outgoing_session_frames.recv() => {
+                frame = self.outgoing_session_frames.recv(), if !self.write_pending => {
                     match frame {
                         Some(frame) => self.on_outgoing_session_frames(frame).await,
                         None => {
@@ -637,22 +692,31 @@ where
                     tracing::error!("{:?}", error);
                     #[cfg(feature = "log")]
                     log::error!("{:?}", error);
-                    // let running = self.on_error(&error).await;
-                    match self.on_error(&error).await {
-                        Ok(running) => {
-                            outcome = Err(error);
-                            running
-                        }
-                        Err(error) => {
+                    // The first failure is how the engine ended: what its
+                    // cleanup meets after it, a Close that cannot be sent or a
+                    // stream that ends before the peer's Close, does not
+                    // replace it. It is reported before that cleanup; a
+                    // remote Close was reported where it was accepted.
+                    if !matches!(
+                        error,
+                        ConnectionInnerError::RemoteClosed
+                            | ConnectionInnerError::RemoteClosedWithError(_)
+                    ) {
+                        self.transport.report_connection_ended(Err(&error));
+                    }
+                    let running = match self.on_error(&error).await {
+                        Ok(running) => running,
+                        Err(_cleanup) => {
                             // Stop the session if error cannot be handled
                             #[cfg(feature = "tracing")]
-                            tracing::error!("Unable to handle error {:?}", error);
+                            tracing::error!("Unable to handle error {:?}", _cleanup);
                             #[cfg(feature = "log")]
-                            log::error!("Unable to handle error {:?}", error);
-                            outcome = Err(error);
+                            log::error!("Unable to handle error {:?}", _cleanup);
                             Running::Stop
                         }
-                    }
+                    };
+                    outcome = Err(error);
+                    running
                 }
             };
 
@@ -680,16 +744,385 @@ where
             Err(Error::RemoteClosed) => ConnectionStopReason::RemoteClosed,
             _ => ConnectionStopReason::Closed,
         };
-        self.connection
-            .set_connection_stop_reason(connection_stop_reason);
-
-        self.control.close();
-        self.outgoing_session_frames.close();
+        tx.complete(result, || {
+            self.connection
+                .set_connection_stop_reason(connection_stop_reason);
+            self.control.close();
+            self.outgoing_session_frames.close();
+        });
 
         #[cfg(feature = "tracing")]
         tracing::debug!("Stopped");
         #[cfg(feature = "log")]
         log::debug!("Stopped");
-        let _ = tx.send(result);
+    }
+}
+
+#[cfg(test)]
+mod incoming_tests {
+    use super::*;
+    use crate::endpoint::Connection as _;
+    use crate::{frames::amqp::RefusedTransfer, Connection};
+    use fe2o3_amqp_types::performatives::Open;
+    use tokio::sync::mpsc;
+
+    fn refused() -> Frame {
+        Frame::new(3u16, FrameBody::TransferRefused(RefusedTransfer::new()))
+    }
+
+    fn test_open() -> Open {
+        Open {
+            container_id: "refusal".into(),
+            hostname: None,
+            max_frame_size: Default::default(),
+            channel_max: Default::default(),
+            idle_time_out: None,
+            outgoing_locales: None,
+            incoming_locales: None,
+            offered_capabilities: None,
+            desired_capabilities: None,
+            properties: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sender_echo_can_settle_without_repeating_an_oversized_state() {
+        use fe2o3_amqp_types::{
+            definitions::Role, messaging::Rejected, performatives::Disposition,
+        };
+
+        let (io, peer_io) = tokio::io::duplex(4096);
+        let mut peer = Transport::<_, Frame>::bind(peer_io, 4096, None);
+        let (_control, control) = mpsc::channel(1);
+        let (_out, outgoing_session_frames) = mpsc::channel(1);
+        let mut engine = ConnectionEngine {
+            transport: Transport::bind(io, 512, None),
+            connection: Connection::new(ConnectionState::Opened, test_open()),
+            control,
+            outgoing_session_frames,
+            heartbeat: HeartBeat::never(),
+            write_pending: false,
+            retired_allocations: Default::default(),
+        };
+        engine
+            .on_outgoing_session_frames(SessionFrame::new(
+                0u16,
+                SessionFrameBody::DispositionEcho(Disposition {
+                    role: Role::Sender,
+                    first: 2,
+                    last: Some(3),
+                    settled: true,
+                    state: Some(
+                        Rejected {
+                            error: Some(definitions::Error::new(
+                                AmqpError::InternalError,
+                                "x".repeat(600),
+                                None,
+                            )),
+                        }
+                        .into(),
+                    ),
+                    batchable: false,
+                }),
+            ))
+            .await
+            .unwrap();
+        engine.transport.flush().await.unwrap();
+        let FrameBody::Disposition(echo) = peer.next().await.unwrap().unwrap().body else {
+            panic!("expected a settlement Disposition");
+        };
+        assert_eq!(
+            (echo.role, echo.first, echo.last),
+            (Role::Sender, 2, Some(3))
+        );
+        assert!(echo.settled);
+        assert!(echo.state.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_transfer_on_a_retired_session_is_consumed_quietly() {
+        let mut connection = Connection::new(ConnectionState::Opened, test_open());
+        let (to_session, mut session) = mpsc::channel(1);
+        connection
+            .session_by_incoming_channel
+            .insert(IncomingChannel(3), Arc::new(to_session));
+        let (io, _peer) = tokio::io::duplex(4096);
+        let (_control, controls) = mpsc::channel(1);
+        let (_out, outgoing) = mpsc::channel(1);
+        let mut engine = ConnectionEngine {
+            transport: Transport::bind(io, 4096, None),
+            connection,
+            control: controls,
+            outgoing_session_frames: outgoing,
+            heartbeat: HeartBeat::never(),
+            write_pending: false,
+            retired_allocations: Default::default(),
+        };
+        assert!(matches!(
+            engine.on_incoming(refused()).await.unwrap(),
+            Running::Continue
+        ));
+        {
+            let second = engine.on_incoming(refused());
+            tokio::pin!(second);
+            tokio_test::assert_pending!(futures_util::poll!(second.as_mut()));
+            let first = session.recv().await.unwrap();
+            assert_eq!(first.channel, 3);
+            assert!(matches!(first.body, SessionFrameBody::TransferRefused));
+            assert!(matches!(second.await.unwrap(), Running::Continue));
+        }
+        assert!(matches!(
+            session.recv().await.unwrap().body,
+            SessionFrameBody::TransferRefused
+        ));
+        drop(session);
+        assert!(matches!(
+            engine.on_incoming(refused()).await.unwrap(),
+            Running::Continue
+        ));
+        engine.connection.session_by_incoming_channel.clear();
+        assert!(matches!(
+            engine.on_incoming(refused()).await.unwrap(),
+            Running::Continue
+        ));
+        assert!(matches!(
+            engine.connection.local_state,
+            ConnectionState::Opened
+        ));
+        for state in [
+            ConnectionState::CloseSent,
+            ConnectionState::Discarding,
+            ConnectionState::End,
+        ] {
+            engine.connection.local_state = state.clone();
+            let result = engine.on_incoming(refused()).await.unwrap();
+            assert!(matches!(
+                (state, result),
+                (ConnectionState::End, Running::Stop)
+                    | (
+                        ConnectionState::CloseSent | ConnectionState::Discarding,
+                        Running::Continue
+                    )
+            ));
+        }
+    }
+
+    /// The real Close control closes outbound admission before writing Close.
+    /// Its receipt by the peer gates already-in-flight session input: it must
+    /// still reach the original relay, without any frame following our Close.
+    #[tokio::test]
+    async fn a_local_close_keeps_crossing_session_frames_without_later_output() {
+        use fe2o3_amqp_types::{
+            definitions::Role,
+            performatives::{Attach, Begin, End, Flow},
+        };
+
+        for peer_error in [
+            None,
+            Some(definitions::Error::new(
+                AmqpError::InternalError,
+                None,
+                None,
+            )),
+        ] {
+            let mut connection = Connection::new(ConnectionState::Opened, test_open());
+            let (to_session, mut session) = mpsc::channel(8);
+            let outgoing_channel = connection.allocate_session(to_session).unwrap();
+            let (io, peer_io) = tokio::io::duplex(4096);
+            let mut peer = Transport::<_, Frame>::bind(peer_io, 4096, None);
+            let (_control, controls) = mpsc::channel(1);
+            let (out, outgoing) = mpsc::channel(1);
+            let mut engine = ConnectionEngine {
+                transport: Transport::bind(io, 4096, None),
+                connection,
+                control: controls,
+                outgoing_session_frames: outgoing,
+                heartbeat: HeartBeat::never(),
+                write_pending: false,
+                retired_allocations: Default::default(),
+            };
+            assert!(matches!(
+                engine
+                    .on_control(ConnectionControl::Close(None))
+                    .await
+                    .unwrap(),
+                Running::Continue
+            ));
+            assert!(matches!(
+                engine.connection.local_state(),
+                ConnectionState::CloseSent
+            ));
+            assert!(matches!(
+                peer.next().await.unwrap().unwrap().body,
+                FrameBody::Close(Close { error: None })
+            ));
+            assert!(out.is_closed());
+
+            let frames = [
+                FrameBody::Begin(Begin {
+                    remote_channel: Some(outgoing_channel.0),
+                    next_outgoing_id: 0,
+                    incoming_window: 8,
+                    outgoing_window: 8,
+                    handle_max: Default::default(),
+                    offered_capabilities: None,
+                    desired_capabilities: None,
+                    properties: None,
+                }),
+                FrameBody::Attach(Attach {
+                    name: "crossing-attach".into(),
+                    handle: 0.into(),
+                    role: Role::Receiver,
+                    snd_settle_mode: Default::default(),
+                    rcv_settle_mode: Default::default(),
+                    source: None,
+                    target: None,
+                    unsettled: None,
+                    incomplete_unsettled: false,
+                    initial_delivery_count: None,
+                    max_message_size: None,
+                    offered_capabilities: None,
+                    desired_capabilities: None,
+                    properties: None,
+                }),
+                FrameBody::Flow(Flow {
+                    next_incoming_id: Some(0),
+                    incoming_window: 8,
+                    next_outgoing_id: 0,
+                    outgoing_window: 8,
+                    handle: None,
+                    delivery_count: None,
+                    link_credit: None,
+                    available: None,
+                    drain: false,
+                    echo: false,
+                    properties: None,
+                }),
+                FrameBody::End(End { error: None }),
+            ];
+            for (index, frame) in frames.into_iter().enumerate() {
+                peer.send(Frame::new(3u16, frame)).await.unwrap();
+                let frame = engine.transport.next().await.unwrap().unwrap();
+                assert!(matches!(
+                    engine.on_incoming(frame).await.unwrap(),
+                    Running::Continue
+                ));
+                let received = session.recv().await.unwrap();
+                assert_eq!(received.channel, 3);
+                assert!(matches!(
+                    (index, received.body),
+                    (0, SessionFrameBody::Begin(_))
+                        | (1, SessionFrameBody::Attach(_))
+                        | (2, SessionFrameBody::Flow(_))
+                        | (3, SessionFrameBody::End(_))
+                ));
+                assert!(matches!(
+                    engine.connection.local_state(),
+                    ConnectionState::CloseSent
+                ));
+            }
+            // Closed outbound admission also refuses new session output.
+            assert!(out
+                .send(SessionFrame::new(
+                    0u16,
+                    SessionFrameBody::End(End { error: None })
+                ))
+                .await
+                .is_err());
+            {
+                let next = peer.next();
+                tokio::pin!(next);
+                tokio_test::assert_pending!(futures_util::poll!(next.as_mut()));
+            }
+
+            peer.send(Frame::new(
+                0u16,
+                FrameBody::Close(Close {
+                    error: peer_error.clone(),
+                }),
+            ))
+            .await
+            .unwrap();
+            let frame = engine.transport.next().await.unwrap().unwrap();
+            let result = engine.on_incoming(frame).await;
+            match peer_error {
+                None => assert!(matches!(result.unwrap(), Running::Stop)),
+                Some(expected) => assert!(
+                    matches!(result, Err(ConnectionInnerError::RemoteClosedWithError(actual)) if actual == expected)
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod allocation_completion_tests {
+    use super::*;
+    use crate::connection::Connection;
+    use fe2o3_amqp_types::performatives::Open;
+    use tokio::sync::mpsc;
+    #[tokio::test]
+    async fn late_session_allocation_retires_without_ending_connection() {
+        for sent_first in [false, true] {
+            let (io, _peer) = tokio::io::duplex(4096);
+            let (_, control) = mpsc::channel(1);
+            let (_, outgoing_session_frames) = mpsc::channel(1);
+            let mut engine = ConnectionEngine {
+                connection: Connection::new(
+                    ConnectionState::Opened,
+                    Open {
+                        container_id: "test".into(),
+                        hostname: None,
+                        max_frame_size: Default::default(),
+                        channel_max: Default::default(),
+                        idle_time_out: None,
+                        outgoing_locales: None,
+                        incoming_locales: None,
+                        offered_capabilities: None,
+                        desired_capabilities: None,
+                        properties: None,
+                    },
+                ),
+                transport: Transport::bind(io, 512, None),
+                control,
+                outgoing_session_frames,
+                heartbeat: HeartBeat::never(),
+                write_pending: false,
+                retired_allocations: Default::default(),
+            };
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let output = seen.clone();
+            let (responder, waiter) =
+                crate::completion::channel_with(Some(crate::completion::CompletionSink::new(
+                    move |result: Result<OutgoingChannel, AllocSessionError>| {
+                        output.lock().push(result.unwrap().0)
+                    },
+                )));
+            let waiter = if sent_first {
+                Some(waiter)
+            } else {
+                drop(waiter);
+                None
+            };
+            let (tx, _incoming) = mpsc::channel(1);
+            engine
+                .on_control(ConnectionControl::AllocateSession { tx, responder })
+                .await
+                .unwrap();
+            drop(waiter);
+            assert_eq!(*seen.lock(), [0]);
+            let (tx, _incoming) = mpsc::channel(1);
+            let (responder, reply) = crate::completion::channel();
+            engine
+                .on_control(ConnectionControl::AllocateSession { tx, responder })
+                .await
+                .unwrap();
+            assert_eq!(reply.await.unwrap().unwrap().0, 0);
+            assert_eq!(engine.connection.session_by_outgoing_channel.len(), 1);
+            assert!(matches!(
+                engine.connection.local_state,
+                ConnectionState::Opened
+            ));
+        }
     }
 }

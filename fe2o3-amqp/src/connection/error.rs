@@ -150,7 +150,7 @@ impl From<ConnectionStateError> for OpenError {
 
 /// Error with connection
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ConnectionInnerError {
+pub enum ConnectionInnerError {
     /// Transport error
     #[error(transparent)]
     TransportError(#[from] transport::Error),
@@ -174,6 +174,10 @@ pub(crate) enum ConnectionInnerError {
     /// Remote peer closed connection with error
     #[error("Remote peer closed connection with error {}", .0)]
     RemoteClosedWithError(definitions::Error),
+
+    /// The incoming stream ended while the connection was open
+    #[error("Incoming stream closed")]
+    IncomingClosed,
 }
 
 impl<T> From<mpsc::error::SendError<T>> for ConnectionInnerError
@@ -241,6 +245,10 @@ impl From<ConnectionInnerError> for Error {
             ConnectionInnerError::NotFound(val) => Self::NotFound(val),
             ConnectionInnerError::RemoteClosed => Self::RemoteClosed,
             ConnectionInnerError::RemoteClosedWithError(val) => Self::RemoteClosedWithError(val),
+            // The stream's end, as a transport reports it.
+            ConnectionInnerError::IncomingClosed => Self::TransportError(transport::Error::Io(
+                io::Error::new(io::ErrorKind::UnexpectedEof, "Incoming stream closed"),
+            )),
         }
     }
 }
@@ -267,8 +275,8 @@ pub(crate) enum AllocSessionError {
     #[error("The connection stopped: {:?}", .0)]
     ConnectionStopped(ConnectionStopReason),
 
-    #[error("Reached connection channel max")]
-    ChannelMaxReached,
+    #[error("Reached negotiated channel maximum {maximum}")]
+    ChannelMaxReached { maximum: u16 },
 }
 
 pub(crate) enum DeallcoSessionError {

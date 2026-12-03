@@ -8,7 +8,6 @@ use fe2o3_amqp_types::{
     performatives::Attach,
     primitives::Symbol,
 };
-use parking_lot::RwLock;
 use tokio::sync::{mpsc, Notify};
 
 use crate::{
@@ -96,7 +95,13 @@ where
             shared.fallback_rcv_settle_mode.clone()
         };
 
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(shared.buffer_size);
+        let capacity = crate::session::link_incoming_capacity(
+            &session.control,
+            shared.buffer_size,
+            session.session_stop_reason(),
+        )
+        .await?;
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(capacity);
 
         let flow_state_inner = LinkFlowStateInner {
             initial_delivery_count: self.initial_delivery_count,
@@ -111,7 +116,10 @@ where
         let flow_state_producer = Producer::new(notifier.clone(), flow_state.clone());
         let flow_state_consumer = Consumer::new(notifier, flow_state);
 
-        let unsettled = Arc::new(RwLock::new(None));
+        let unsettled = Arc::new(crate::link::unsettled_store::Store::new(
+            None,
+            shared.unsettled_limits,
+        )?);
         let link_handle = LinkRelay::Sender {
             tx: incoming_tx,
             output_handle: (),
@@ -147,6 +155,7 @@ where
         });
 
         let mut link = SenderLink::<Target> {
+            operation_dispatch: None,
             role: PhantomData,
             local_state: LinkState::Unattached, // will be set in `on_incoming_attach`
 
@@ -166,6 +175,7 @@ where
             max_frame_size: session.max_frame_size(),
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
+            attach_refused: None,
         };
 
         let outgoing = session.outgoing.clone();

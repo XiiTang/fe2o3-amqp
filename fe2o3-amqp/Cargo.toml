@@ -39,6 +39,9 @@ native-tls = ["tokio-native-tls", "libnative-tls"]
 # Listener implementation
 acceptor = []
 
+# Deterministic consumer regressions at native ownership/query boundaries.
+test-util = []
+
 # SASL SCRAM
 scram = ["sha1", "sha2", "rand", "base64", "stringprep", "hmac", "pbkdf2"]
 
@@ -94,8 +97,8 @@ testcontainers.workspace = true
 fe2o3-amqp-ext = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "parking_lot"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "parking_lot", "test-util"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "parking_lot"]}
+tokio = { workspace = true, features = ["rt", "macros", "parking_lot", "test-util"]}
 getrandom = { workspace = true, features = ["wasm_js"] }

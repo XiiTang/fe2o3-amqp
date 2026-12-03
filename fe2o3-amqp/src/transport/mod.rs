@@ -33,6 +33,7 @@ use self::{error::NegotiationError, protocol_header::ProtocolHeaderCodec};
 
 pub(crate) mod error;
 pub use error::Error;
+pub mod observation;
 pub mod protocol_header;
 
 pin_project! {
@@ -49,6 +50,7 @@ pin_project! {
         idle_timeout: Option<IdleTimeout>,
         // frame type
         ftype: PhantomData<Ftype>,
+        observer: Option<std::sync::Arc<dyn observation::IncomingFrameObserver>>,
     }
 }
 
@@ -56,6 +58,26 @@ impl<Io, Ftype> Transport<Io, Ftype>
 where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
+    /// Install the observer after SASL negotiation and before AMQP Open.
+    pub fn set_incoming_frame_observer(
+        &mut self,
+        observer: Option<std::sync::Arc<dyn observation::IncomingFrameObserver>>,
+    ) {
+        self.observer = observer;
+    }
+    pub(crate) fn report_open_failed(&self, error: &crate::connection::OpenError) {
+        if let Some(observer) = &self.observer {
+            observer.connection_open_failed(error);
+        }
+    }
+    pub(crate) fn report_connection_ended(
+        &self,
+        result: Result<(), &crate::connection::ConnectionInnerError>,
+    ) {
+        if let Some(observer) = &self.observer {
+            observer.connection_ended(result);
+        }
+    }
     /// Consume the transport and return the underlying codec
     pub fn into_framed_codec(
         self,
@@ -98,6 +120,7 @@ where
             framed_read,
             idle_timeout,
             ftype: PhantomData,
+            observer: None,
         }
     }
 }
@@ -445,14 +468,19 @@ where
 
     fn start_send(
         mut self: std::pin::Pin<&mut Self>,
-        item: amqp::Frame,
+        mut item: amqp::Frame,
     ) -> Result<(), Self::Error> {
         use std::pin::Pin;
 
         let mut bytesmut = BytesMut::new();
         let max_frame_size = self.framed_write.encoder().max_frame_length();
+        let transfer = matches!(&item.body, amqp::FrameBody::Transfer { .. });
+        item.body.check_outbound_control(max_frame_size)?;
         let mut encoder = amqp::FrameEncoder::new(max_frame_size);
         encoder.encode(item, &mut bytesmut)?;
+        if !transfer {
+            amqp::check_frame_bytes(bytesmut.len(), max_frame_size)?;
+        }
 
         while bytesmut.len() > max_frame_size {
             let partial = bytesmut.split_to(max_frame_size);
@@ -485,6 +513,38 @@ where
     }
 }
 
+/// Progress from the duplex driver. A flush completion wakes the engine to
+/// admit its next outbound frame; it is not exposed as a peer protocol event.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep the incoming frame hot path inline, as SessionOutgoingItem does"
+)]
+pub(crate) enum DuplexEvent {
+    Flushed,
+    Incoming(Option<Result<amqp::Frame, Error>>),
+}
+impl<Io> Transport<Io, amqp::Frame>
+where
+    Io: AsyncRead + AsyncWrite + Unpin,
+{
+    pub(crate) async fn next_event(&mut self, flush_pending: bool) -> DuplexEvent {
+        futures_util::future::poll_fn(|cx| {
+            let mut this = std::pin::Pin::new(&mut *self);
+            if flush_pending {
+                match this.as_mut().poll_flush(cx) {
+                    Poll::Ready(Ok(())) => return Poll::Ready(DuplexEvent::Flushed),
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(DuplexEvent::Incoming(Some(Err(error))))
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            this.poll_next(cx).map(DuplexEvent::Incoming)
+        })
+        .await
+    }
+}
+
 impl<Io> Stream for Transport<Io, amqp::Frame>
 where
     Io: AsyncRead + Unpin,
@@ -511,8 +571,25 @@ where
                             Err(err) => return Poll::Ready(Some(Err(err.into()))),
                         };
                         // tracing::debug!("raw bytes {:#x?}", &src[..]);
+                        let raw = this.observer.as_ref().map(|_| src.clone().freeze());
                         let mut decoder = amqp::FrameDecoder {};
-                        Poll::Ready(decoder.decode(&mut src).map_err(Into::into).transpose())
+                        let mut decoded = decoder.decode(&mut src).map_err(Into::into);
+                        if let (Ok(Some(frame)), Some(raw), Some(observer)) =
+                            (&mut decoded, raw, this.observer.as_ref())
+                        {
+                            let action = observer.incoming(std::sync::Arc::new(
+                                observation::IncomingFrame::from_decoded(raw, frame),
+                            ));
+                            if matches!(action, observation::IncomingFrameAction::RefuseTransfer) {
+                                assert!(
+                                    matches!(frame.body, amqp::FrameBody::Transfer { .. }),
+                                    "only Transfer may be refused"
+                                );
+                                frame.body =
+                                    amqp::FrameBody::TransferRefused(amqp::RefusedTransfer::new());
+                            }
+                        }
+                        Poll::Ready(decoded.transpose())
                     }
                     None => Poll::Ready(None),
                 }
@@ -626,6 +703,92 @@ mod tests {
         protocol_header::ProtocolHeaderCodec,
         Transport,
     };
+
+    #[tokio::test]
+    async fn outbound_controls_are_whole_frames_or_typed_refusals() {
+        use tokio::io::AsyncReadExt;
+        fn open(bytes: usize) -> Open {
+            Open {
+                container_id: "x".repeat(bytes).into(),
+                hostname: None,
+                max_frame_size: Default::default(),
+                channel_max: Default::default(),
+                idle_time_out: None,
+                outgoing_locales: None,
+                incoming_locales: None,
+                offered_capabilities: None,
+                desired_capabilities: None,
+                properties: None,
+            }
+        }
+        let exact = (400..512)
+            .find(|bytes| serde_amqp::to_vec(&open(*bytes)).unwrap().len() + 8 == 512)
+            .expect("Open with exactly 512 wire bytes");
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        let mut transport = Transport::bind_to_framed_codec(
+            FramedWrite::new(write, super::length_delimited_encoder(512)),
+            FramedRead::new(read, super::length_delimited_decoder(512)),
+            None,
+        );
+        let refusal = transport
+            .send(Frame::new(0u16, FrameBody::Open(open(exact + 1))))
+            .await;
+        assert!(
+            matches!(refusal, Err(super::Error::FrameSizeExceeded(size)) if size.maximum == 512 && size.observed == 513)
+        );
+        transport
+            .send(Frame::new(0u16, FrameBody::Open(open(exact))))
+            .await
+            .unwrap();
+        drop(transport);
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire.len(), 512);
+        assert_eq!(&wire[..4], &512u32.to_be_bytes());
+        assert_eq!(
+            serde_amqp::from_slice::<Open>(&wire[8..])
+                .unwrap()
+                .container_id,
+            open(exact).container_id
+        );
+    }
+
+    #[tokio::test]
+    async fn required_close_keeps_a_bounded_wire_condition() {
+        use fe2o3_amqp_types::{
+            definitions::{AmqpError, Error, ErrorCondition},
+            performatives::Close,
+        };
+
+        let (client, peer) = tokio::io::duplex(4096);
+        let mut client = Transport::<_, Frame>::bind(client, 512, None);
+        let mut peer = Transport::<_, Frame>::bind(peer, 512, None);
+        for (condition, expected) in [
+            (AmqpError::InternalError.into(), AmqpError::InternalError),
+            (
+                ErrorCondition::Custom("x".repeat(600).into()),
+                AmqpError::ResourceLimitExceeded,
+            ),
+        ] {
+            client
+                .send(Frame::new(
+                    0u16,
+                    FrameBody::Close(Close {
+                        error: Some(Error::new(condition, "x".repeat(600), None)),
+                    }),
+                ))
+                .await
+                .unwrap();
+            let FrameBody::Close(Close { error: Some(error) }) =
+                peer.next().await.unwrap().unwrap().body
+            else {
+                panic!("expected a Close with a wire condition");
+            };
+            assert_eq!(error.condition, expected.into());
+            assert!(error.description.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn test_length_delimited_codec() {
@@ -743,5 +906,65 @@ mod tests {
         let frame = Frame::new(0u16, body);
 
         transport.send(frame).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod duplex_progress_tests {
+    use super::*;
+    use fe2o3_amqp_types::performatives::Open;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[tokio::test]
+    async fn inbound_frame_and_idle_processing_continue_while_outbound_flush_is_blocked() {
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut transport = Transport::<_, amqp::Frame>::bind(socket, 512, None);
+        let open = Open {
+            container_id: "x".repeat(256),
+            hostname: None,
+            max_frame_size: 512u32.into(),
+            channel_max: Default::default(),
+            idle_time_out: None,
+            outgoing_locales: None,
+            incoming_locales: None,
+            offered_capabilities: None,
+            desired_capabilities: None,
+            properties: None,
+        };
+        transport
+            .feed(amqp::Frame::new(0u16, amqp::FrameBody::Open(open)))
+            .await
+            .unwrap();
+        peer.write_all(&[0, 0, 0, 8, 2, 0, 0, 0]).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), transport.next_event(true))
+            .await
+            .unwrap();
+        assert!(matches!(
+            event,
+            DuplexEvent::Incoming(Some(Ok(amqp::Frame {
+                body: amqp::FrameBody::Empty,
+                ..
+            })))
+        ));
+        assert!(
+            !transport.framed_write.write_buffer().is_empty(),
+            "the test must actually have a blocked write"
+        );
+        let (raw, event) = tokio::join!(
+            async {
+                let mut size = [0u8; 4];
+                peer.read_exact(&mut size).await.unwrap();
+                let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+                frame[..4].copy_from_slice(&size);
+                peer.read_exact(&mut frame[4..]).await.unwrap();
+                frame
+            },
+            transport.next_event(true)
+        );
+        assert!(matches!(event, DuplexEvent::Flushed));
+        let observed = observation::IncomingFrame::decode(raw.into()).unwrap();
+        assert!(
+            matches!(&observed.performative, Some(fe2o3_amqp_types::performatives::Performative::Open(value)) if value.container_id == "x".repeat(256))
+        );
+        assert!(transport.framed_write.write_buffer().is_empty());
     }
 }

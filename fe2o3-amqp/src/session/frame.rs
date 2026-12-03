@@ -21,6 +21,7 @@ pub(crate) enum SessionOutgoingItem {
 pub(crate) struct SessionFrame {
     pub channel: u16, // outgoing/local channel number
     pub body: SessionFrameBody,
+    pub queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl SessionFrame {
@@ -28,12 +29,14 @@ impl SessionFrame {
         Self {
             channel: channel.into(),
             body,
+            queue_slot: None,
         }
     }
 }
 
 // #[derive(Debug)]
 pub(crate) enum SessionFrameBody {
+    TransferRefused,
     // Frames handled by Link
     Attach(Attach),
     Flow(Flow),
@@ -42,6 +45,7 @@ pub(crate) enum SessionFrameBody {
         payload: Payload,
     },
     Disposition(Disposition),
+    DispositionEcho(Disposition),
     Detach(Detach),
 
     // Frames handled by Session
@@ -52,6 +56,7 @@ pub(crate) enum SessionFrameBody {
 impl std::fmt::Debug for SessionFrameBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::TransferRefused => f.write_str("TransferRefused"),
             Self::Attach(arg0) => f.debug_tuple("Attach").field(arg0).finish(),
             Self::Flow(arg0) => f.debug_tuple("Flow").field(arg0).finish(),
             Self::Transfer {
@@ -63,6 +68,7 @@ impl std::fmt::Debug for SessionFrameBody {
                 .field("payload.len", &payload.len())
                 .finish(),
             Self::Disposition(arg0) => f.debug_tuple("Disposition").field(arg0).finish(),
+            Self::DispositionEcho(arg0) => f.debug_tuple("DispositionEcho").field(arg0).finish(),
             Self::Detach(arg0) => f.debug_tuple("Detach").field(arg0).finish(),
             Self::Begin(arg0) => f.debug_tuple("Begin").field(arg0).finish(),
             Self::End(arg0) => f.debug_tuple("End").field(arg0).finish(),

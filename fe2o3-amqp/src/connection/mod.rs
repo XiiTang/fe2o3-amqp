@@ -14,10 +14,7 @@ use fe2o3_amqp_types::{
 use futures_util::{Sink, SinkExt};
 use slab::Slab;
 use tokio::{
-    sync::{
-        mpsc::Sender,
-        oneshot::{self, error::TryRecvError},
-    },
+    sync::{mpsc::Sender, oneshot::error::TryRecvError},
     task::JoinHandle,
 };
 
@@ -67,6 +64,8 @@ type SessionRelay = Arc<Sender<SessionIncomingItem>>;
 /// variants describe a remote-initiated close.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStopReason {
+    /// The owner stopped local processing without a Close exchange.
+    Stopped,
     /// The connection closed cleanly (locally)
     Closed,
     /// We closed the connection with this error
@@ -88,9 +87,10 @@ pub enum ConnectionStopReason {
 pub struct ConnectionHandle<R> {
     /// Only change this value in `on_close` method
     pub(crate) is_closed: bool,
+    pub(crate) engine_joined: bool,
     pub(crate) control: Sender<ConnectionControl>,
     pub(crate) handle: JoinHandle<()>,
-    pub(crate) outcome: oneshot::Receiver<Result<(), Error>>,
+    pub(crate) outcome: crate::util::engine_outcome::EngineOutcome<Error>,
 
     // outgoing channel for session
     pub(crate) outgoing: Sender<SessionFrame>,
@@ -110,6 +110,9 @@ impl<R> std::fmt::Debug for ConnectionHandle<R> {
 
 impl<R> Drop for ConnectionHandle<R> {
     fn drop(&mut self) {
+        if self.is_closed {
+            return;
+        }
         if let Err(_error) = self.control.try_send(ConnectionControl::Close(None)) {
             #[cfg(any(feature = "log", feature = "tracing"))]
             {
@@ -129,6 +132,21 @@ impl<R> Drop for ConnectionHandle<R> {
 }
 
 impl<R> ConnectionHandle<R> {
+    /// Stop the local engine and join its task, without sending protocol cleanup.
+    /// Returns a natural protocol end that won before the stop, or the task failure.
+    /// An owner-requested stop returns `Ok`. Repeated calls after observation return `Ok`.
+    /// The owner must separately stop its transport/children.
+    pub async fn stop_and_join(&mut self) -> Result<(), Error> {
+        self.is_closed = true;
+        self.outcome
+            .stop_and_join(&mut self.handle, &mut self.engine_joined, || {
+                let _ = self
+                    .connection_stop_reason
+                    .set(ConnectionStopReason::Stopped);
+            })
+            .await
+    }
+
     /// Checks if the underlying event loop has stopped
     pub fn is_closed(&self) -> bool {
         match self.is_closed {
@@ -187,10 +205,17 @@ impl<R> ConnectionHandle<R> {
         ///
         /// This method is not supported in wasm32 targets, please use `drop()` instead.
         pub async fn close(&mut self) -> Result<(), Error> {
-            // If sending is unsuccessful, the `ConnectionEngine` event loop is
-            // already dropped, this should be reflected by `JoinError` then.
-            let _ = self.control.send(ConnectionControl::Close(None)).await;
+            self.enqueue_close().await;
             self.on_close().await
+        }
+
+        /// Queue a graceful Close without receiving its result.
+        ///
+        /// After this returns, use [`Self::on_close`] to receive the original
+        /// engine outcome. A closed control channel also leaves the engine
+        /// outcome as the authority on how the connection closed.
+        pub async fn enqueue_close(&mut self) {
+            let _ = self.control.send(ConnectionControl::Close(None)).await;
         }
 
         /// Close the connection with an error
@@ -227,7 +252,7 @@ impl<R> ConnectionHandle<R> {
         if self.is_closed {
             return Err(Error::IllegalState);
         }
-        match (&mut self.outcome).await {
+        match self.outcome.recv().await {
             Ok(res) => {
                 self.is_closed = true;
                 res
@@ -244,7 +269,13 @@ impl<R> ConnectionHandle<R> {
         &mut self,
         tx: Sender<SessionIncomingItem>,
     ) -> Result<OutgoingChannel, AllocSessionError> {
-        let (responder, resp_rx) = oneshot::channel();
+        let sink = crate::completion::CompletionSink::<Result<u16, AllocSessionError>>::current()
+            .map(|sink| {
+                sink.map_input(|result: Result<OutgoingChannel, AllocSessionError>| {
+                    result.map(|channel| channel.0)
+                })
+            });
+        let (responder, resp_rx) = crate::completion::channel_with(sink);
         self.control
             .send(ConnectionControl::AllocateSession { tx, responder })
             .await
@@ -628,7 +659,9 @@ impl endpoint::Connection for Connection {
 
         // check if there is enough
         if outgoing_channel > self.agreed_channel_max as usize {
-            Err(AllocSessionError::ChannelMaxReached)
+            Err(AllocSessionError::ChannelMaxReached {
+                maximum: self.agreed_channel_max,
+            })
         } else {
             entry.insert(Arc::new(tx));
             Ok(OutgoingChannel(outgoing_channel as u16))
@@ -698,7 +731,7 @@ impl endpoint::Connection for Connection {
         end: End,
     ) -> Result<(), Self::Error> {
         match &self.local_state {
-            ConnectionState::Opened => {}
+            ConnectionState::Opened | ConnectionState::CloseSent => {}
             _ => return Err(ConnectionInnerError::IllegalState),
         }
 
@@ -845,7 +878,7 @@ impl Connection {
         begin: &Begin,
     ) -> Result<Option<&SessionRelay>, ConnectionInnerError> {
         match &self.local_state {
-            ConnectionState::Opened => {}
+            ConnectionState::Opened | ConnectionState::CloseSent => {}
             // TODO: what about pipelined
             _ => return Err(ConnectionInnerError::IllegalState),
         }
@@ -919,6 +952,150 @@ mod tests {
             Err(AllocSessionError::ConnectionStopped(
                 ConnectionStopReason::Closed
             ))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod local_stop_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Released(Arc<AtomicBool>);
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    #[tokio::test]
+    async fn stop_returns_the_published_natural_protocol_result() {
+        let (published, ready) = tokio::sync::oneshot::channel();
+        let (outcome_tx, outcome) = crate::util::engine_outcome::EngineOutcome::channel();
+        let task = tokio::spawn(async move {
+            outcome_tx.complete(Err(Error::RemoteClosed), || {});
+            published.send(()).unwrap();
+        });
+        ready.await.unwrap();
+        let (control, _commands) = tokio::sync::mpsc::channel(1);
+        let (outgoing, _outgoing_rx) = tokio::sync::mpsc::channel(1);
+        let mut owner = ConnectionHandle {
+            is_closed: false,
+            engine_joined: false,
+            handle: task,
+            outcome,
+            control,
+            outgoing,
+            connection_stop_reason: Arc::new(OnceLock::new()),
+            session_listener: (),
+            max_frame_size: 65532,
+        };
+        let end = owner.stop_and_join().await;
+        assert_eq!(
+            end.err().map(|e| e.to_string()),
+            Some(Error::RemoteClosed.to_string())
+        );
+        owner.stop_and_join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn natural_end_after_the_first_probe_before_abort_is_returned() {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let engine_barrier = barrier.clone();
+        let (outcome_tx, mut outcome) = crate::util::engine_outcome::EngineOutcome::channel();
+        let task = tokio::spawn(async move {
+            engine_barrier.wait();
+            outcome_tx.complete(Err(Error::RemoteClosed), || {});
+            engine_barrier.wait();
+        });
+        outcome.before_stop = Some(Box::new(move || {
+            barrier.wait();
+            barrier.wait();
+        }));
+        let (control, _commands) = tokio::sync::mpsc::channel(1);
+        let (outgoing, _outgoing_rx) = tokio::sync::mpsc::channel(1);
+        let mut owner = ConnectionHandle {
+            is_closed: false,
+            engine_joined: false,
+            handle: task,
+            outcome,
+            control,
+            outgoing,
+            connection_stop_reason: Arc::new(OnceLock::new()),
+            session_listener: (),
+            max_frame_size: 65532,
+        };
+        assert!(matches!(
+            owner.stop_and_join().await,
+            Err(Error::RemoteClosed)
+        ));
+        owner.stop_and_join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_returns_a_real_task_panic_without_a_natural_result() {
+        let (outcome_tx, outcome) = crate::util::engine_outcome::EngineOutcome::channel();
+        let (panicking, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _sender = outcome_tx;
+            panicking.send(()).unwrap();
+            panic!("engine task panic");
+        });
+        ready.await.unwrap();
+        let (control, _commands) = tokio::sync::mpsc::channel(1);
+        let (outgoing, _outgoing_rx) = tokio::sync::mpsc::channel(1);
+        let mut owner = ConnectionHandle {
+            is_closed: false,
+            engine_joined: false,
+            handle: task,
+            outcome,
+            control,
+            outgoing,
+            connection_stop_reason: Arc::new(OnceLock::new()),
+            session_listener: (),
+            max_frame_size: 65532,
+        };
+        assert!(
+            matches!(owner.stop_and_join().await, Err(Error::JoinError(error)) if error.is_panic())
+        );
+        owner.stop_and_join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_joins_a_blocked_engine_without_protocol_cleanup_or_detached_work() {
+        let released = Arc::new(AtomicBool::new(false));
+        let owned = released.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (outcome_tx, outcome) = crate::util::engine_outcome::EngineOutcome::channel();
+        let task = tokio::spawn(async move {
+            let _released = Released(owned);
+            let _outcome = outcome_tx;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        let (control, mut commands) = tokio::sync::mpsc::channel(1);
+        let (outgoing, _outgoing_rx) = tokio::sync::mpsc::channel(1);
+        let mut owner = ConnectionHandle {
+            is_closed: false,
+            engine_joined: false,
+            handle: task,
+            outcome,
+            control,
+            outgoing,
+            connection_stop_reason: Arc::new(OnceLock::new()),
+            session_listener: (),
+            max_frame_size: 65532,
+        };
+        owner.stop_and_join().await.unwrap();
+        owner.stop_and_join().await.unwrap();
+        assert!(released.load(Ordering::Acquire));
+        assert!(matches!(
+            owner.connection_stop_reason.get(),
+            Some(ConnectionStopReason::Stopped)
+        ));
+        drop(owner);
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
         ));
     }
 }

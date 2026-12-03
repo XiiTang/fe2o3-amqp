@@ -7,12 +7,11 @@ use fe2o3_amqp_types::{
     messaging::{Source, Target, TargetArchetype},
     primitives::{Symbol, Ulong},
 };
-use parking_lot::RwLock;
 use tokio::sync::{mpsc, Notify};
 
 use crate::{
     connection::DEFAULT_OUTGOING_BUFFER_SIZE,
-    endpoint::{LinkExt, OutputHandle},
+    endpoint::{LinkExt, OutputAttachment},
     link::{Link, LinkIncomingItem, LinkRelay},
     session::{self, SessionHandle},
     util::{Consumer, Producer},
@@ -24,8 +23,8 @@ use super::{
     sender::SenderInner,
     state::{LinkFlowState, LinkFlowStateInner, LinkState},
     target_archetype::VerifyTargetArchetype,
-    ArcUnsettledMap, Receiver, ReceiverAttachError, ReceiverFlowState, ReceiverLink,
-    ReceiverRelayFlowState, Sender, SenderAttachError, SenderFlowState, SenderLink,
+    ArcUnsettledMap, AttachRefusalReporter, Receiver, ReceiverAttachError, ReceiverFlowState,
+    ReceiverLink, ReceiverRelayFlowState, Sender, SenderAttachError, SenderFlowState, SenderLink,
     SenderRelayFlowState, SessionStopReason,
 };
 
@@ -59,6 +58,8 @@ pub struct WithoutSource;
 #[derive(Debug)]
 pub struct WithSource;
 
+type PopulationPermit = Arc<parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
 /// Builder for a Link
 #[derive(Debug, Clone)]
 pub struct Builder<Role, T, NameState, SS, TS> {
@@ -84,6 +85,9 @@ pub struct Builder<Role, T, NameState, SS, TS> {
 
     /// The maximum message size supported by the link endpoint
     pub max_message_size: Option<Ulong>,
+    /// Optional configured unsettled retention bounds, kept across recovery.
+    pub unsettled_limits: Option<super::UnsettledLimits>,
+    population: Option<PopulationPermit>,
 
     /// The extension capabilities the sender supports
     pub offered_capabilities: Option<Vec<Symbol>>,
@@ -119,6 +123,10 @@ pub struct Builder<Role, T, NameState, SS, TS> {
     /// Default to true
     pub verify_incoming_target: bool,
 
+    /// Reports the library's refusal of the peer's Attach answer before the
+    /// link's own closing Detach or Session End
+    pub(crate) attach_refused: Option<AttachRefusalReporter>,
+
     // Type state markers
     role: PhantomData<Role>,
     name_state: PhantomData<NameState>,
@@ -136,6 +144,8 @@ impl<Role, T> Default for Builder<Role, T, WithoutName, WithoutSource, WithoutTa
             target: Default::default(),
             initial_delivery_count: Default::default(),
             max_message_size: Default::default(),
+            unsettled_limits: None,
+            population: None,
             offered_capabilities: Default::default(),
             desired_capabilities: Default::default(),
             properties: Default::default(),
@@ -150,6 +160,7 @@ impl<Role, T> Default for Builder<Role, T, WithoutName, WithoutSource, WithoutTa
             auto_accept: false,
             verify_incoming_source: true,
             verify_incoming_target: true,
+            attach_refused: None,
         }
     }
 }
@@ -178,6 +189,38 @@ impl<T, NameState, SS, TS> Builder<role::ReceiverMarker, T, NameState, SS, TS> {
 }
 
 impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
+    /// Report the library's refusal of the peer's Attach answer synchronously,
+    /// before this link sends its own closing Detach or Session End. The error
+    /// is the role's `SenderAttachError` or `ReceiverAttachError`; the attach
+    /// still returns its own result after that cleanup. The callback must not
+    /// block or call native code.
+    pub fn attach_refusal_reporter(mut self, report: super::AttachRefusalReport) -> Self {
+        self.attach_refused = Some(crate::session::Reporter(report));
+        self
+    }
+
+    /// Bound this link's unsettled entry count and aggregate retained content.
+    /// No deployment defaults are selected by the library; omitted limits keep
+    /// upstream behavior. Exhaustion permanently ends the unsettled owner.
+    pub fn unsettled_limits(mut self, limits: super::UnsettledLimits) -> Self {
+        self.unsettled_limits = Some(limits);
+        self
+    }
+
+    /// Move an admitted population slot into the newly created unsettled Store.
+    /// A cloned builder shares the opportunity to take the slot once.
+    pub fn store_population_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        self.population = Some(Arc::new(parking_lot::Mutex::new(Some(permit))));
+        self
+    }
+
+    fn take_population_permit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+        self.population
+            .as_ref()
+            .map(|permit| permit.lock().take().ok_or(()))
+            .transpose()
+    }
+
     /// The name of the link
     pub fn name(self, name: impl Into<String>) -> Builder<Role, T, WithName, SS, TS> {
         Builder {
@@ -188,6 +231,8 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             target: self.target,
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
+            unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -202,6 +247,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             auto_accept: self.auto_accept,
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
+            attach_refused: self.attach_refused,
         }
     }
 
@@ -215,6 +261,8 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             target: self.target,
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
+            unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -229,6 +277,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             auto_accept: self.auto_accept,
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
+            attach_refused: self.attach_refused,
         }
     }
 
@@ -242,6 +291,8 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             target: self.target,
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
+            unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -256,6 +307,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             auto_accept: self.auto_accept,
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
+            attach_refused: self.attach_refused,
         }
     }
 
@@ -281,6 +333,8 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             target: self.target,
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
+            unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             properties: self.properties,
@@ -295,6 +349,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             auto_accept: self.auto_accept,
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
+            attach_refused: self.attach_refused,
         }
     }
 
@@ -311,6 +366,8 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             target: Some(target.into()), // setting target
             initial_delivery_count: self.initial_delivery_count,
             max_message_size: self.max_message_size,
+            unsettled_limits: self.unsettled_limits,
+            population: self.population,
             offered_capabilities: self.offered_capabilities,
             desired_capabilities: self.desired_capabilities,
             buffer_size: self.buffer_size,
@@ -325,6 +382,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             auto_accept: self.auto_accept,
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
+            attach_refused: self.attach_refused,
         }
     }
 
@@ -342,6 +400,8 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
                 target: Some(coordinator), // setting target
                 initial_delivery_count: self.initial_delivery_count,
                 max_message_size: self.max_message_size,
+            unsettled_limits: self.unsettled_limits,
+            population: self.population,
                 offered_capabilities: self.offered_capabilities,
                 desired_capabilities: self.desired_capabilities,
                 buffer_size: self.buffer_size,
@@ -356,6 +416,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
                 auto_accept: self.auto_accept,
                 verify_incoming_source: self.verify_incoming_source,
                 verify_incoming_target: self.verify_incoming_target,
+            attach_refused: self.attach_refused,
             }
         }
     }
@@ -417,7 +478,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
     pub(crate) fn create_link<C, M>(
         self,
         unsettled: ArcUnsettledMap<M>,
-        output_handle: OutputHandle,
+        output_handle: OutputAttachment,
         flow_state_consumer: C,
         session_stop_reason: Arc<OnceLock<SessionStopReason>>,
         max_frame_size: usize,
@@ -429,6 +490,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
 
         // Create a link
         Link::<Role, T, C, M> {
+            operation_dispatch: None,
             role: PhantomData,
             local_state,
             // state_code,
@@ -452,6 +514,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             max_frame_size,
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
+            attach_refused: self.attach_refused,
         }
     }
 }
@@ -530,14 +593,32 @@ where
     }
 
     async fn attach_inner<R>(
-        mut self,
+        self,
         session: &mut SessionHandle<R>,
     ) -> Result<SenderInner<SenderLink<T>>, SenderAttachError> {
+        self.attach_inner_tracked(session, None).await
+    }
+    async fn attach_inner_tracked<R>(
+        mut self,
+        session: &mut SessionHandle<R>,
+        dispatch: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<SenderInner<SenderLink<T>>, SenderAttachError> {
         let buffer_size = self.buffer_size;
-        let (incoming_tx, mut incoming_rx) = mpsc::channel::<LinkIncomingItem>(self.buffer_size);
+        let capacity = session::link_incoming_capacity(
+            &session.control,
+            self.buffer_size,
+            session.session_stop_reason(),
+        )
+        .await?;
+        let (incoming_tx, mut incoming_rx) = mpsc::channel::<LinkIncomingItem>(capacity);
         let outgoing = session.outgoing.clone();
         let (producer, consumer) = self.create_flow_state_containers();
-        let unsettled = Arc::new(RwLock::new(None));
+        let unsettled = Arc::new(crate::link::unsettled_store::Store::with_population(
+            None,
+            self.unsettled_limits,
+            self.take_population_permit()
+                .map_err(|()| SenderAttachError::IllegalState)?,
+        )?);
 
         let link_relay = LinkRelay::new_sender(incoming_tx, producer, unsettled.clone());
         let output_handle = session::allocate_link(
@@ -555,6 +636,7 @@ where
             session.max_frame_size(),
         );
 
+        link.operation_dispatch = dispatch;
         match link
             .exchange_attach(&session.outgoing, &mut incoming_rx, false)
             .await
@@ -649,10 +731,21 @@ where
         // TODO: how to avoid clone?
         let buffer_size = self.buffer_size;
         let credit_mode = self.credit_mode.clone();
-        let (incoming_tx, mut incoming_rx) = mpsc::channel::<LinkIncomingItem>(self.buffer_size);
+        let capacity = session::link_incoming_capacity(
+            &session.control,
+            self.buffer_size,
+            session.session_stop_reason(),
+        )
+        .await?;
+        let (incoming_tx, mut incoming_rx) = mpsc::channel::<LinkIncomingItem>(capacity);
         let outgoing = session.outgoing.clone();
         let (relay_flow_state, flow_state) = self.create_flow_state_containers();
-        let unsettled = Arc::new(RwLock::new(None));
+        let unsettled = Arc::new(crate::link::unsettled_store::Store::with_population(
+            None,
+            self.unsettled_limits,
+            self.take_population_permit()
+                .map_err(|()| ReceiverAttachError::IllegalState)?,
+        )?);
         let auto_accept = self.auto_accept;
 
         let link_relay = LinkRelay::new_receiver(
@@ -706,6 +799,9 @@ where
             outgoing,
             incoming: incoming_rx,
             incomplete_transfer: None,
+            self_close: None,
+            incoming_recovery: Default::default(),
+            receive_budget: crate::link::receive_budget::ReceiveBudget::new(32 * 1024 * 1024),
         };
 
         if let CreditMode::Auto(credit) = inner.credit_mode {
@@ -718,6 +814,11 @@ where
 
 cfg_transaction! {
     impl Builder<role::SenderMarker, Coordinator, WithName, WithSource, WithTarget> {
+        /// Attach with metadata set when Attach enters the session's queue.
+        pub async fn attach_tracked<R>(self, session: &mut SessionHandle<R>, dispatch: Arc<std::sync::atomic::AtomicBool>) -> Result<Controller, SenderAttachError> {
+            self.attach_inner_tracked(session, Some(dispatch)).await.map(|inner| Controller { inner: tokio::sync::Mutex::new(Some(inner)) })
+        }
+
         /// Attach the link as a transaction controller
         pub async fn attach<R>(
             self,
@@ -726,8 +827,113 @@ cfg_transaction! {
             use tokio::sync::Mutex;
 
             self.attach_inner(session).await.map(|inner| Controller {
-                inner: Mutex::new(inner),
+                inner: Mutex::new(Some(inner)),
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod suspension_tests {
+    use super::*;
+    use crate::link::{unsettled_store::Store, LinkFrame};
+    use fe2o3_amqp_types::performatives::Detach;
+
+    #[tokio::test]
+    async fn suspend_only_stopped_nonclosed_sender_without_protocol_cleanup() {
+        for (stopped, closed, queued_close, allowed) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (true, true, false, false),
+            (true, false, true, false),
+        ] {
+            let mut builder = Sender::builder().name("retained").target("queue");
+            let (_producer, consumer) = builder.create_flow_state_containers();
+            let stop = Arc::new(OnceLock::new());
+            if stopped {
+                stop.set(SessionStopReason::Stopped).unwrap();
+            }
+            let mut link = builder.create_link(
+                Arc::new(Store::new(None, None).unwrap()),
+                crate::endpoint::OutputAttachment::for_tests(0),
+                consumer,
+                stop,
+                65532,
+            );
+            link.local_state = if closed {
+                LinkState::Closed
+            } else {
+                LinkState::Attached
+            };
+            let (session, _control) = mpsc::channel(8);
+            let (outgoing, mut sent) = mpsc::channel(8);
+            let (frames, incoming) = mpsc::channel(8);
+            if queued_close {
+                frames
+                    .send(LinkFrame::Detach(
+                        Detach {
+                            handle: 0.into(),
+                            closed: true,
+                            error: None,
+                        },
+                        crate::endpoint::AttachmentId::allocate(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            let (_outcome, outcome) = crate::util::engine_outcome::EngineOutcome::channel();
+            let mut next_session = SessionHandle {
+                is_ended: true,
+                engine_joined: false,
+                control: session.clone(),
+                outgoing: outgoing.clone().into(),
+                engine_handle: tokio::spawn(std::future::pending()),
+                outcome,
+                session_stop_reason: Arc::new(OnceLock::new()),
+                link_listener: (),
+                max_frame_size: 65532,
+            };
+            let sender = Sender {
+                inner: SenderInner {
+                    link,
+                    buffer_size: 8,
+                    session,
+                    outgoing: outgoing.into(),
+                    incoming,
+                },
+            };
+            let retained = sender.into_detached();
+            assert_eq!(retained.is_ok(), allowed);
+            assert!(matches!(
+                sent.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            // An active endpoint was rejected, so its normal Drop semantics still apply.
+            if let Ok(endpoint) = retained {
+                let first = endpoint
+                    .resume_on_session_until(&next_session, std::future::ready(()))
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    first.kind,
+                    crate::link::SenderResumeErrorKind::Interrupted
+                ));
+                let second = first
+                    .detached_sender
+                    .resume_on_session_until(&next_session, std::future::ready(()))
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    second.kind,
+                    crate::link::SenderResumeErrorKind::Interrupted
+                ));
+                assert!(matches!(
+                    sent.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+                drop(second);
+            }
+            next_session.stop_and_join().await.unwrap();
         }
     }
 }

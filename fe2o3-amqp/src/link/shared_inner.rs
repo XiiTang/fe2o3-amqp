@@ -9,7 +9,10 @@ use crate::{
     session::{self, error::AllocLinkError},
 };
 
-use super::{state::LinkState, DetachError, LinkFrame, LinkRelay, SessionStopReason};
+use super::{
+    attach_declined, state::LinkState, DetachError, LinkExchangeError, LinkFrame, LinkRelay,
+    SessionStopReason,
+};
 
 pub(crate) trait LinkEndpointInner
 where
@@ -38,6 +41,10 @@ where
         is_reattaching: bool,
     ) -> Result<<Self::Link as LinkAttach>::AttachExchange, <Self::Link as LinkAttach>::AttachError>;
 
+    async fn exchange_attach_for_close(
+        &mut self,
+    ) -> Result<(), <Self::Link as LinkAttach>::AttachError>;
+
     async fn handle_attach_error(
         &mut self,
         attach_error: <Self::Link as LinkAttach>::AttachError,
@@ -56,7 +63,13 @@ where
     async fn reallocate_output_handle(
         &mut self,
     ) -> Result<(), <Self::Link as LinkAttach>::AttachError> {
-        let (tx, incoming) = mpsc::channel(self.buffer_size());
+        let capacity = session::link_incoming_capacity(
+            self.session_control(),
+            self.buffer_size(),
+            self.session_stop_reason(),
+        )
+        .await?;
+        let (tx, incoming) = mpsc::channel(capacity);
         let link_relay = self.as_new_link_relay(tx);
         *self.reader_mut() = incoming;
         let link_name = self.link().name().to_string();
@@ -66,34 +79,9 @@ where
             link_relay,
             self.session_stop_reason(),
         )
-        .await?; // FIXME: cancel safe?
+        .await?;
         *self.link_mut().output_handle_mut() = Some(handle);
         Ok(())
-    }
-}
-
-pub(crate) trait LinkEndpointInnerReattach
-where
-    Self: LinkEndpointInner + Send + Sync,
-    <Self::Link as LinkAttach>::AttachError: From<AllocLinkError> + Send + Sync,
-{
-    fn handle_reattach_outcome(
-        &mut self,
-        outcome: <Self::Link as LinkAttach>::AttachExchange,
-    ) -> Result<&mut Self, <Self::Link as LinkAttach>::AttachError>;
-
-    /// # Cancel safety
-    ///
-    /// This should be cancel safe if oneshot channel is cancel safe
-    async fn reattach_inner(
-        &mut self,
-    ) -> Result<&mut Self, <Self::Link as LinkAttach>::AttachError> {
-        self.reallocate_output_handle().await?; // FIXME: cancel safe? if oneshot channel is cancel safe
-        match self.exchange_attach(true).await // cancel safe: the attach exchange only awaits on mpsc operations
-        {
-            Ok(attach_exchange) => self.handle_reattach_outcome(attach_exchange),
-            Err(attach_error) => Err(self.handle_attach_error(attach_error).await),
-        }
     }
 }
 
@@ -123,7 +111,7 @@ where
 
 impl<T> LinkEndpointInnerDetach for T
 where
-    T: LinkEndpointInner + LinkEndpointInnerReattach + Send + Sync,
+    T: LinkEndpointInner + Send + Sync,
     T::Link: LinkDetach<DetachError = DetachError>,
     <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
 {
@@ -143,24 +131,11 @@ where
                 self.send_detach(false, error).await?;
 
                 let remote_detach = recv_remote_detach(self).await?;
-                if remote_detach.closed {
-                    // AMQP 1.0 §2.6.6: the peer sent a closing detach while we
-                    // were sending a non-closing detach, so we must reattach
-                    // and then send a closing detach.
-                    reattach_then_close(self).await?;
-                    Err(DetachError::ClosedByRemote)
-                } else {
-                    self.link_mut().on_detach_reply(remote_detach)
-                }
+                finish_nonclosing_detach(self, remote_detach).await
             }
             LinkState::DetachSent => {
                 let remote_detach = recv_remote_detach(self).await?;
-                if remote_detach.closed {
-                    reattach_then_close(self).await?;
-                    Err(DetachError::ClosedByRemote)
-                } else {
-                    self.link_mut().on_detach_reply(remote_detach)
-                }
+                finish_nonclosing_detach(self, remote_detach).await
             }
             LinkState::Detached => Ok(()),
             LinkState::CloseSent => {
@@ -282,18 +257,19 @@ where
 /// # Cancel safety
 ///
 /// This is cancel safe if oneshot channel is cancel safe
-async fn reattach_then_close<T>(link_inner: &mut T) -> Result<(), DetachError>
+pub(super) async fn reattach_then_close<T>(link_inner: &mut T) -> Result<(), DetachError>
 where
-    T: LinkEndpointInner + LinkEndpointInnerReattach + Send + Sync,
+    T: LinkEndpointInner + Send + Sync,
     T::Link: LinkDetach<DetachError = DetachError>,
     <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
 {
-    if let Err(_attach_error) = link_inner.reattach_inner().await {
+    if let Err(attach_error) = reattach_for_close(link_inner).await {
+        if let Some(size) = T::Link::attach_frame_size_error(&attach_error) {
+            return Err(size.clone().into());
+        }
         // The reattach that completes the AMQP 1.0 §2.6.6 handshake failed.
-        // This helper is generic over the link type, so the concrete
-        // `AttachError` cannot be inspected here and `DetachError` cannot
-        // carry it. The cause is derived from the shared session stop reason;
-        // with none recorded the error is `IllegalState`.
+        // For other refusals the cause comes from the shared session stop reason.
+        // With none recorded the error is `IllegalState`.
         //
         // The faithful mappings are `SessionStopped` -> `SessionStopped`,
         // `IllegalState` -> `IllegalState`, and `RemoteClosedWithError` ->
@@ -331,7 +307,7 @@ where
 /// This is cancel safe because it only `.await` on `recv()` from a `tokio::mpsc::Receiver`
 pub(super) async fn recv_remote_detach<T>(link_inner: &mut T) -> Result<Detach, DetachError>
 where
-    T: LinkEndpointInner + LinkEndpointInnerReattach + Send + Sync,
+    T: LinkEndpointInner + Send + Sync,
     T::Link: LinkDetach<DetachError = DetachError>,
     <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
 {
@@ -339,18 +315,249 @@ where
         match link_inner
             .reader_mut()
             .recv()
-            .await // cancel safe
+            .await
             .ok_or_else(|| detach_error_from_stop_reason(link_inner))?
         {
-            LinkFrame::Detach(detach) => return Ok(detach),
+            LinkFrame::Detach(detach, _) => return Ok(detach),
             _frame => {
-                // The only other frames should be Attach or Detach, (or Transfer if receiver).
-                // Ignore all other frames
+                // A late Attach or admitted Transfer can precede the answer.
                 #[cfg(feature = "tracing")]
                 tracing::debug!("Non-detach frame received: {:?}", _frame);
                 #[cfg(feature = "log")]
                 log::debug!("Non-detach frame received: {:?}", _frame);
-                continue;
+            }
+        }
+    }
+}
+
+async fn finish_nonclosing_detach<T>(inner: &mut T, detach: Detach) -> Result<(), DetachError>
+where
+    T: LinkEndpointInner,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+{
+    if detach.closed {
+        // AMQP 1.0 §2.6.6 completes a crossed close by reattaching and closing.
+        reattach_then_close(inner).await?;
+        Err(DetachError::ClosedByRemote)
+    } else {
+        inner.link_mut().on_detach_reply(detach)
+    }
+}
+
+/// Start suspension immediately when interrupted. A late Attach is still
+/// correlated to this endpoint. A refusal leaves its closing Detach to the
+/// original owner and the Session relay.
+pub(super) async fn interrupt_resume<T>(
+    inner: &mut T,
+    peer_role: definitions::Role,
+    refusal: <T::Link as LinkAttach>::AttachError,
+) -> Result<Option<<T::Link as LinkAttach>::AttachError>, DetachError>
+where
+    T: LinkEndpointInner,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+{
+    if !matches!(
+        inner.link().local_state(),
+        LinkState::AttachSent | LinkState::IncompleteAttachSent
+    ) {
+        return inner.detach_with_error(None).await.map(|()| None);
+    }
+    inner.send_detach(false, None).await?;
+    loop {
+        match inner.reader_mut().recv().await {
+            Some(LinkFrame::Attach(attach)) if attach_declined(&attach, &peer_role) => {
+                return Ok(Some(refusal));
+            }
+            Some(LinkFrame::Detach(detach, _)) => {
+                return finish_nonclosing_detach(inner, detach).await.map(|()| None);
+            }
+            Some(_) => {}
+            None => return Err(detach_error_from_stop_reason(inner)),
+        }
+    }
+}
+
+/// The Session already owns the reply to this peer-initiated exchange.
+pub(super) async fn finish_refused_resume<T>(inner: &mut T) -> Result<(), DetachError>
+where
+    T: LinkEndpointInner,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+{
+    let detach = recv_remote_detach(inner).await?;
+    if !detach.closed {
+        // The remote Attach supplied no terminus. Suspension is unproved.
+        return Err(DetachError::IllegalState);
+    }
+    inner.link_mut().apply_remote_detach_outcome(detach)?;
+    Ok(())
+}
+
+/// Reallocate and validate an Attach without reconciling unsettled deliveries.
+async fn reattach_for_close<T>(inner: &mut T) -> Result<(), <T::Link as LinkAttach>::AttachError>
+where
+    T: LinkEndpointInner + Send + Sync,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+{
+    let result = match inner.reallocate_output_handle().await {
+        Ok(()) => inner.exchange_attach_for_close().await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => Err(inner.handle_attach_error(error).await),
+    }
+}
+
+/// Keep the caller's correlation guard through the entire crossed handshake.
+pub(super) async fn reattach_then_close_exact<T, F, G, E>(
+    inner: &mut T,
+    before: &mut F,
+    error: Option<definitions::Error>,
+) -> Result<(), LinkExchangeError<<T::Link as LinkAttach>::AttachError, E>>
+where
+    T: LinkEndpointInner + Send + Sync,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+    F: FnMut() -> Result<G, E> + Send,
+    G: Send,
+    E: Send,
+{
+    let _correlation = before().map_err(LinkExchangeError::Correlation)?;
+    reattach_for_close(inner)
+        .await
+        .map_err(LinkExchangeError::Attach)?;
+    inner
+        .send_detach(true, error)
+        .await
+        .map_err(LinkExchangeError::Detach)?;
+    let reply = recv_remote_detach(inner)
+        .await
+        .map_err(LinkExchangeError::Detach)?;
+    inner
+        .link_mut()
+        .on_detach_reply(reply)
+        .map_err(LinkExchangeError::Detach)
+}
+
+/// Exact close shared by ordinary links and the transaction controller.
+/// Crate visibility is required by transaction::controller; other helpers
+/// stay scoped to the link module.
+pub(crate) async fn close_exact<T, F, G, E>(
+    inner: &mut T,
+    peer_suspended: bool,
+    before: &mut F,
+) -> Result<(), LinkExchangeError<<T::Link as LinkAttach>::AttachError, E>>
+where
+    T: LinkEndpointInner + Send + Sync,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+    F: FnMut() -> Result<G, E> + Send,
+    G: Send,
+    E: Send,
+{
+    if peer_suspended
+        && !matches!(
+            inner.link().local_state(),
+            LinkState::Detached | LinkState::Closed
+        )
+    {
+        let reply = recv_remote_detach(inner)
+            .await
+            .map_err(LinkExchangeError::Detach)?;
+        let _ = inner.link_mut().apply_remote_detach_outcome(reply);
+    }
+    match inner.link().local_state() {
+        LinkState::Detached => reattach_then_close_exact(inner, before, None).await,
+        LinkState::Closed => Ok(()),
+        LinkState::DetachSent => {
+            let reply = recv_remote_detach(inner)
+                .await
+                .map_err(LinkExchangeError::Detach)?;
+            if reply.closed {
+                reattach_then_close_exact(inner, before, None).await?;
+                Err(LinkExchangeError::Detach(DetachError::ClosedByRemote))
+            } else {
+                inner
+                    .link_mut()
+                    .apply_remote_detach_outcome(reply)
+                    .map_err(|error| LinkExchangeError::Detach(error.into()))
+            }
+        }
+        state => {
+            if !matches!(state, LinkState::CloseSent) {
+                inner
+                    .send_detach(true, None)
+                    .await
+                    .map_err(|_| LinkExchangeError::Detach(detach_error_from_stop_reason(inner)))?;
+            }
+            let reply = recv_remote_detach(inner)
+                .await
+                .map_err(LinkExchangeError::Detach)?;
+            if reply.closed {
+                inner
+                    .link_mut()
+                    .on_detach_reply(reply)
+                    .map_err(LinkExchangeError::Detach)
+            } else {
+                let _ = inner.link_mut().apply_remote_detach_outcome(reply);
+                reattach_then_close_exact(inner, before, None).await
+            }
+        }
+    }
+}
+
+/// Sender suspension retains the ordinary state machine, with exact crossed close.
+pub(super) async fn detach_exact<T, F, G, E>(
+    inner: &mut T,
+    before: &mut F,
+) -> Result<(), LinkExchangeError<<T::Link as LinkAttach>::AttachError, E>>
+where
+    T: LinkEndpointInner + Send + Sync,
+    T::Link: LinkDetach<DetachError = DetachError>,
+    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
+    F: FnMut() -> Result<G, E> + Send,
+    G: Send,
+    E: Send,
+{
+    match inner.link().local_state() {
+        LinkState::Detached => Ok(()),
+        LinkState::Closed => Err(LinkExchangeError::Detach(DetachError::ClosedByRemote)),
+        LinkState::CloseSent => {
+            let reply = recv_remote_detach(inner)
+                .await
+                .map_err(LinkExchangeError::Detach)?;
+            if reply.closed {
+                inner
+                    .link_mut()
+                    .on_detach_reply(reply)
+                    .map_err(LinkExchangeError::Detach)?;
+            } else {
+                let _ = inner.link_mut().apply_remote_detach_outcome(reply);
+                reattach_then_close_exact(inner, before, None).await?;
+            }
+            Err(LinkExchangeError::Detach(DetachError::ClosedByRemote))
+        }
+        state => {
+            if !matches!(state, LinkState::DetachSent) {
+                inner
+                    .send_detach(false, None)
+                    .await
+                    .map_err(LinkExchangeError::Detach)?;
+            }
+            let reply = recv_remote_detach(inner)
+                .await
+                .map_err(LinkExchangeError::Detach)?;
+            if reply.closed {
+                reattach_then_close_exact(inner, before, None).await?;
+                Err(LinkExchangeError::Detach(DetachError::ClosedByRemote))
+            } else {
+                inner
+                    .link_mut()
+                    .on_detach_reply(reply)
+                    .map_err(LinkExchangeError::Detach)
             }
         }
     }

@@ -724,94 +724,6 @@ These results apply to this assertion-correction commit on top of 66bed4b8;
 only this validation note changed after the checks. No runtime change.
 
 
-## Interrupted resume uses upstream suspension cleanup (2026-10-28)
-
-The Boundless interruption/timeout adaptation returned the endpoint immediately,
-while an admitted Attach still had an unanswered peer response. On the real
-Artemis reconnect case, the consumer restored its old router binding, then
-rejected that late Attach as a duplicate and aborted an unrelated normal Close.
-The capture shows local Attach/Close, remote Attach/Flow, consumer refusal, then
-remote normal Close and a successful proxy copy; it is not a broker EOF first.
-
-Restore the standard cleanup from upstream 0.18.1 (8fd06bc3,
-Sender::resume_with_timeout_inner): the ownership-returning explicit interruption
-entries and native timeout entries call existing detach_with_error(None) before
-returning the detached endpoint. Its existing LinkState match sends nothing for
-Detached (before Attach admission), and sends/completes a nonclosing Detach for
-an admitted half-open Attach, consuming the late Attach and Detach answer. Keep
-upstream's actual cleanup error on failure. The consumer's existing owned resume
-retains its recovering scope until this completion; the caller's wait is separate.
-No new signal, state, cell, replay or fallback owner. Apply the same original
-sender/receiver timeout class, preserving native unsettled/partial custody.
-
-The deterministic detached_link_frames regression covers interruption before
-and after real Attach admission, actual paused-clock timeout expiry, successful
-and error-bearing cleanup answers for both roles, and an actual subsequent resume; the existing partial-receiver pre-dispatch
-regression retains its original no-frame and partial-body assertions. The
-consumer keeps its original successful logical Close and joined-pumps assertion.
-Upstream 8fd06bc3 comparison for each changed or retained resume path:
-
-| Path | Upstream behavior | This patch / regression |
-| --- | --- | --- |
-| Native timeout | All timed sender/receiver resume variants cancel their in-progress exchange, call detach_with_error(None), then return Timeout with detached custody; cleanup failure is returned instead. | Restore that cleanup in every timed variant. The shared regression uses an actual resume_on_session_with_timeout for both roles, pauses Tokio time, holds the late Attach and advances its deadline. |
-| Explicit cancellation | Upstream has no interrupt-future entry; dropping its owning resume future drops its endpoint custody. | Keep the existing fork's ownership-returning Interrupted API, but use the same native suspension cleanup before returning custody. The regression signals that exact entry after real Attach admission; no dropping of the native owner is substituted. |
-| Interruption before dispatch | Native detached state makes detach_with_error a no-op. | Kept; regression's ready interruption sees no Detach before the next real Attach, and the existing partial receiver fixture keeps its no-frame/body-custody assertions. |
-| Half-open cleanup | The helper selects AttachSent but send_detach rejects it; outgoing session Detach also deletes the pending relay before the late Attach can bind. | Correct this upstream defect as P9 below, using the same state admission and close_pending/attachment owner. Regression withholds the Attach reply until it observes nonclosing Detach. |
-| Cleanup error | try_as_sender/try_as_recver return actual Detach error rather than substituting Timeout; cleanup never implies commit/replay. | Kept; the shared regression answers cleanup with a nonclosing error Detach and asserts the original typed error condition for both interruption and timer expiry, then explicitly resumes the retained endpoint. |
-| Retry | Detached custody is returned to the caller; another resume is explicit. | Kept; regression explicitly invokes a subsequent resume and the peer sees its actual Attach/credit. No automatic replay, retry or Discharge. |
-
-The fixture enables Tokio test-util only for dev dependencies to advance the real
-native timeout while the actual late-answer gate is held; no product clock or
-new cancellation signal is introduced.
-
-The class includes both explicit interruption entries and every timed resume
-entry. Restore the same cleanup in sender resume_with_timeout_inner and
-resume_incoming_attach_with_timeout_inner (including their public on-session
-wrappers), and receiver resume_with_timeout_inner,
-resume_incoming_attach_with_timeout and
-resume_incoming_attach_on_session_with_timeout. The shared after-dispatch
-regression covers both roles; all wrappers use the same existing native state
-and attachment path rather than independent recovery behavior.
-
-The first deterministic run exposed the upstream 8fd06bc3 half-open defect:
-shared_inner::detach_with_error selects AttachSent, but Link::send_detach
-accepted only Attached and returned IllegalState. The session also removed its
-pending name/relay as soon as Detach was sent, before the late Attach could bind.
-The consumer owner approved correcting that native path (P9 A).
-
-Allow nonclosing Detach for AttachSent/IncompleteAttachSent, with the existing
-state transition committed only after queue admission. Session::on_outgoing_detach
-retains a still-pending relay/name and original attachment allocation, using the
-same close_pending owner. The current-output checkpoint excludes close_pending,
-so Transfers and link Flow remain suppressed after Detach, even while its native
-binding is retained for answers. The original incoming Attach binds that relay;
-the answering Detach removes close_pending and releases the exact allocation.
-Attached detach, ordinary duplicate/name checks, actual errors and existing
-attachment-id checks keep their behavior. No new signal, cell, history or owner.
-
-AMQP 1.0 Part 2 sections 2.6.4 and 2.6.5 describe Attach then Detach; a local
-endpoint need not wait for an answering Attach before detaching. Mature source
-checks match this: azure-amqp/src/StateTransition.cs sendClose permits OpenSent
-to ClosePipe (lines 26–32), and rhea/lib/link.js::_process sends its Detach after
-its Attach without waiting for the peer (lines 118–132). The regression holds
-that late Attach until it sees the nonclosing Detach and then verifies an actual
-subsequent resume, for both roles; its next expected Attach also catches any
-post-Detach Transfer/Flow. Before-dispatch interruption sends nothing.
-
-Final source validation at 24977d12 on macOS arm64, Darwin 27.2.0, Rust 1.97.0,
-using the consumer-compatible uncommitted local lock (tokio-util 0.7.19):
-all 167 library tests and 35 regressions pass, exit 0; strict Clippy and fmt pass,
-exit 0. All commands run through build-slot on 2026-10-28:
-
-```sh
-cargo test -p fe2o3-amqp --features transaction,acceptor --no-fail-fast --lib --test clean_teardown --test link_stop_reason --test detached_link_frames --test engine_first_failure --test large_message_split --test relay_remote_detach
-cargo clippy -p fe2o3-amqp --features transaction,acceptor --lib --tests -- -D warnings
-cargo fmt --all --check
-```
-
-Only this validation note changed after those checks. The consuming change
-records its independent Artemis and Boundless checks; no local lock, temporary
-diagnostic or dependency override is committed.
 ## W4e: retain allocation answers after cancellation
 
 At 44afcb79, connection/engine.rs:418-422 and session/engine.rs:337-346
@@ -1661,23 +1573,6 @@ and refusal of a large irreducible envelope. `required_close_keeps_a_bounded_wir
 and `a_sender_echo_can_settle_without_repeating_an_oversized_state` check the
 required wire replies.
 
-## Preserve the endpoint and Detach result of Resume
-
-Upstream v0.18.0 and v0.18.4 stop a timed Resume with a nonclosing Detach. A
-Detach error returns before the timeout can be reported. The returned wrapper
-can contain an endpoint that already completed a crossing close. The Boundless
-interruption entry retains the interruption independently of that Detach result
-and exposes whether the native endpoint is suspended, closed or still needs
-cleanup. The native Session still owns the wire reply to a mapped peer close.
-On a declined Attach with a null terminus, the original operation can publish
-that refusal before consuming its correlated closing Detach. An interrupted
-Resume sends its nonclosing Detach immediately, as upstream does, then checks
-the late Attach while awaiting the correlated Detach. If that Attach is a
-refusal, the Session keeps the peer's closing reply even when its own
-suspension crossed the null Attach. The Session regression exercises both
-wire admission orders. The interrupted Resume tests hold the valid Attach
-until the peer sees the suspension Detach.
-
 ## Select the byte sink for the length-delimited codec
 
 Tokio-util 0.7.20 implements Encoder for Bytes and for byte slices. Both
@@ -1724,3 +1619,12 @@ Transfer locally while a Detach arrives. The ingress sequence and final
 admission fence therefore cannot establish a rejected command and are removed.
 The original receipt retains separate partial and complete admission for
 regressions and keeps the checked terminal disposition.
+
+## Remove the explicit interruption extension to link Resume
+
+Boundless opens fresh links after link loss. The fork no longer carries the
+ownership-returning Resume API, refusal-endpoint query, or the late Attach
+handling specific to an interrupted Resume. The upstream protocol's ordinary
+Resume APIs and exact crossed closing exchange still have their original
+callers and regressions. Initial Attach refusal and bounded closing remain
+covered separately.

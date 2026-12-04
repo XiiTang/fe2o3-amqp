@@ -66,35 +66,6 @@ pub mod target_archetype;
 pub(crate) mod unsettled_store;
 pub use unsettled_store::{UnsettledCapacityExceeded, UnsettledLimits};
 
-pub(crate) fn attach_declined(attach: &Attach, peer_role: &Role) -> bool {
-    &attach.role == peer_role
-        && match peer_role {
-            Role::Sender => attach.source.is_none(),
-            Role::Receiver => attach.target.is_none(),
-        }
-}
-
-/// Native custody after an attempted Resume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResumeEndpoint {
-    /// The link can still be resumed.
-    Suspended,
-    /// Native Detach proved the link was closed.
-    Closed,
-    /// The attachment still needs its original cleanup.
-    Unproved,
-}
-
-impl From<&LinkState> for ResumeEndpoint {
-    fn from(state: &LinkState) -> Self {
-        match state {
-            LinkState::Detached => Self::Suspended,
-            LinkState::Closed => Self::Closed,
-            _ => Self::Unproved,
-        }
-    }
-}
-
 /// Internal purpose of Attach validation; close-only never reconciles deliveries.
 pub(crate) enum AttachPurpose {
     Ordinary,
@@ -335,7 +306,7 @@ impl LinkEndObserver {
         (self.0.admit)()
     }
 
-    /// The proof of retirement, after the reporter has received it.
+    /// The reason selected by the Session before it invokes the reporter.
     pub fn end(&self) -> Option<&LinkEnd> {
         self.0.end.get()
     }
@@ -345,9 +316,8 @@ impl LinkEndObserver {
     }
 
     pub(crate) fn retire(&self, reason: LinkEnd) {
-        if self.end().is_none() {
-            (self.0.report)(&reason);
-            let _ = self.0.end.set(reason);
+        if self.0.end.set(reason).is_ok() {
+            (self.0.report)(self.end().expect("selected native link end"));
         }
     }
 }
@@ -1760,65 +1730,3 @@ mod detach_admission_tests {
 #[cfg(test)]
 #[path = "../../tests/support/detached_peer.rs"]
 mod detached_peer;
-#[cfg(test)]
-#[path = "../../tests/support/interrupted_resume.rs"]
-mod interrupted_resume;
-#[cfg(test)]
-mod cleanup_capacity_tests {
-    use super::{
-        delivery::UnsettledMessage,
-        interrupted_resume::{CapConstructors, CapState},
-        receiver_delivery::ReceiverDelivery,
-    };
-    use crate::{Payload, Receiver, Sender};
-
-    // Invoke the real Store admission entry at the peer gate. Keeping this
-    // trigger inside the crate avoids a test hook in the native public API.
-    fn sender_cap(sender: &Sender) -> CapState {
-        let store = sender.inner.link.unsettled.clone();
-        let retained = store.clone();
-        CapState {
-            exhaust: Box::new(move || {
-                let (tx, _outcome) = crate::completion::channel();
-                assert!(store
-                    .register(
-                        vec![2].into(),
-                        UnsettledMessage::new(Payload::from(vec![0; 8192]), None, 0, tx)
-                    )
-                    .is_err());
-            }),
-            check: Box::new(move || {
-                assert!(retained.check().is_err());
-            }),
-        }
-    }
-    fn receiver_cap(receiver: &Receiver) -> CapState {
-        let store = receiver.inner.link.unsettled.clone();
-        let retained = store.clone();
-        CapState {
-            exhaust: Box::new(move || {
-                let state = fe2o3_amqp_types::messaging::Rejected {
-                    error: Some(fe2o3_amqp_types::definitions::Error::new(
-                        fe2o3_amqp_types::definitions::AmqpError::InternalError,
-                        Some("x".repeat(8192)),
-                        None,
-                    )),
-                };
-                assert!(store
-                    .insert(vec![2].into(), ReceiverDelivery::new(Some(state.into())))
-                    .is_err());
-            }),
-            check: Box::new(move || {
-                assert!(retained.check().is_err());
-            }),
-        }
-    }
-    #[tokio::test(start_paused = true)]
-    async fn admitted_resume_cleanup_outlives_interrupt_and_cap() {
-        super::interrupted_resume::run(Some(CapConstructors {
-            sender: sender_cap,
-            receiver: receiver_cap,
-        }))
-        .await;
-    }
-}

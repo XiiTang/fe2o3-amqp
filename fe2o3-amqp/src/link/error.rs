@@ -997,10 +997,6 @@ where
 /// Errors associated with resuming a sender link endpoint
 #[derive(Debug, thiserror::Error)]
 pub enum SenderResumeErrorKind {
-    /// Attach exceeded the destination ceiling before dispatch. The original suspension is retained.
-    #[error(transparent)]
-    AttachTooLargeBeforeDispatch(crate::frames::amqp::FrameSizeExceeded),
-
     /// Sender attach error
     #[error(transparent)]
     AttachError(#[from] SenderAttachError),
@@ -1009,15 +1005,6 @@ pub enum SenderResumeErrorKind {
     #[error(transparent)]
     SendError(#[from] SendError),
 
-    /// A resumed delivery was refused before its first Transfer, after Attach.
-    #[error("{refusal}")]
-    SendRefused {
-        /// The original delivery's pre-dispatch failure.
-        refusal: SendError,
-        /// The result of trying the required nonclosing Detach, if it failed.
-        detach: Option<DetachError>,
-    },
-
     /// Detach/suspend error
     #[error(transparent)]
     DetachError(#[from] DetachError),
@@ -1025,14 +1012,6 @@ pub enum SenderResumeErrorKind {
     /// Resume timed out
     #[error("Resume timed out")]
     Timeout,
-
-    /// The caller interrupted the exchange; the endpoint remains owned.
-    #[error("Resume interrupted")]
-    Interrupted,
-
-    /// Resume was interrupted and its original Detach returned this result.
-    #[error("Resume interrupted during native Detach: {0}")]
-    InterruptedDetach(#[source] DetachError),
 }
 
 /// Sender encountered error with resumption
@@ -1056,10 +1035,6 @@ impl std::error::Error for SenderResumeError {}
 /// Error kind of receiver resumption
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiverResumeErrorKind {
-    /// Attach exceeded the destination ceiling before dispatch. The original suspension is retained.
-    #[error(transparent)]
-    AttachTooLargeBeforeDispatch(crate::frames::amqp::FrameSizeExceeded),
-
     /// Error with exchanging the attach frame
     #[error(transparent)]
     AttachError(#[from] ReceiverAttachError),
@@ -1075,14 +1050,6 @@ pub enum ReceiverResumeErrorKind {
     /// Resume timed out
     #[error("Resume timed out")]
     Timeout,
-
-    /// The caller interrupted the exchange; the endpoint remains owned.
-    #[error("Resume interrupted")]
-    Interrupted,
-
-    /// Resume was interrupted and its original Detach returned this result.
-    #[error("Resume interrupted during native Detach: {0}")]
-    InterruptedDetach(#[source] DetachError),
 }
 
 /// Receiver resumption error

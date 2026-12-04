@@ -1429,16 +1429,6 @@ impl ReceiverSettlementView {
             .info
             .clone()
     }
-    /// Current identity bound by an explicit resumed Transfer, never an ordinary tag reuse.
-    pub fn resumed_delivery_info(&self, tag: &DeliveryTag) -> Option<DeliveryInfo> {
-        self.unsettled
-            .read()
-            .as_ref()?
-            .get(tag)
-            .filter(|entry| entry.received && entry.resumed)?
-            .info
-            .clone()
-    }
     /// Whether this exact physical delivery binding is still unsettled.
     pub fn contains_delivery(&self, info: &DeliveryInfo) -> bool {
         self.delivery_info(info.delivery_tag())
@@ -2646,106 +2636,6 @@ impl DetachedReceiver {
     /// Check the same retained Store without allocating or changing attachment.
     pub fn check_unsettled(&self) -> Result<(), super::UnsettledCapacityExceeded> {
         self.inner.link.unsettled().check()
-    }
-
-    /// Resume under an explicit interruption future. An interruption starts
-    /// native suspension immediately. A refused Attach still carries the
-    /// original endpoint with its matching closing Detach pending.
-    pub async fn resume_on_session_until<R>(
-        mut self,
-        session: &SessionHandle<R>,
-        interrupt: impl std::future::Future<Output = ()>,
-    ) -> Result<ResumingReceiver, ReceiverResumeError> {
-        if let Err(error) = self.inner.link.unsettled.check() {
-            return Err(ReceiverResumeError {
-                detached_recver: self,
-                kind: ReceiverAttachError::from(error).into(),
-            });
-        }
-        if self.inner.link.session_stop_reason.get().is_some() {
-            self = match (Receiver { inner: *self.inner }).into_detached() {
-                Ok(endpoint) => endpoint,
-                Err(endpoint) => {
-                    return Err(ReceiverResumeError {
-                        detached_recver: DetachedReceiver {
-                            inner: Box::new(endpoint.inner),
-                        },
-                        kind: ReceiverAttachError::IllegalState.into(),
-                    });
-                }
-            };
-        }
-        let old_binding = (
-            self.inner.link.session_stop_reason.clone(),
-            self.inner.session.clone(),
-            self.inner.outgoing.clone(),
-            self.inner.link.max_frame_size,
-        );
-        self.inner.switch_session(session);
-        let result = tokio::select! { biased;
-            _ = interrupt => Err(ReceiverResumeErrorKind::Interrupted),
-            result = self.inner.resume_incoming_attach(None, false) => result,
-        };
-        let result = match result {
-            Err(ReceiverResumeErrorKind::AttachError(
-                ReceiverAttachError::ControlFrameTooLarge(size),
-            )) => {
-                // A receiver Resume exchanges one Attach. This error returns
-                // before that exchange can change the retained delivery receipts.
-                self.inner
-                    .link
-                    .retire_unadvertised_attach(&self.inner.session)
-                    .await;
-                (
-                    self.inner.link.session_stop_reason,
-                    self.inner.session,
-                    self.inner.outgoing,
-                    self.inner.link.max_frame_size,
-                ) = old_binding;
-                Err(ReceiverResumeErrorKind::AttachTooLargeBeforeDispatch(size))
-            }
-            Err(ReceiverResumeErrorKind::Interrupted) => Err(
-                match super::shared_inner::interrupt_resume(
-                    &mut *self.inner,
-                    definitions::Role::Sender,
-                    ReceiverAttachError::IncomingSourceIsNone,
-                )
-                .await
-                {
-                    Ok(Some(refusal)) => refusal.into(),
-                    Ok(None) => ReceiverResumeErrorKind::Interrupted,
-                    Err(error) => ReceiverResumeErrorKind::InterruptedDetach(error),
-                },
-            ),
-            result => result,
-        };
-        match result {
-            Ok(exchange) => {
-                let receiver = Receiver { inner: *self.inner };
-                Ok(match exchange {
-                    ReceiverAttachExchange::Complete => ResumingReceiver::Complete(receiver),
-                    ReceiverAttachExchange::IncompleteUnsettled => {
-                        ResumingReceiver::IncompleteUnsettled(receiver)
-                    }
-                    ReceiverAttachExchange::Resume => ResumingReceiver::Resume(receiver),
-                })
-            }
-            Err(kind) => Err(ReceiverResumeError {
-                detached_recver: self,
-                kind,
-            }),
-        }
-    }
-
-    /// Reports the endpoint's native custody after a Resume refusal.
-    pub fn resume_endpoint(&self) -> super::ResumeEndpoint {
-        (&self.inner.link.local_state).into()
-    }
-
-    /// Consume the peer's closing Detach after it declined the mapped Attach.
-    /// The caller retains this attachment and bounds the original cleanup.
-    pub async fn finish_refused_resume(&mut self) -> Result<(), DetachError> {
-        super::shared_inner::finish_refused_resume(&mut *self.inner).await
     }
 
     /// Get a reference to the link's source field
@@ -4352,45 +4242,16 @@ mod tests {
                 .unwrap()
                 .received
         );
-        let (control, _controls) = mpsc::channel(8);
-        let (outgoing, mut next_sent) = mpsc::channel(8);
-        let (_outcome, outcome) = crate::util::engine_outcome::EngineOutcome::channel();
-        let mut next_session = SessionHandle {
-            is_ended: true,
-            engine_joined: false,
-            control,
-            outgoing: outgoing.into(),
-            engine_handle: tokio::spawn(std::future::pending()),
-            outcome,
-            session_stop_reason: Arc::new(OnceLock::new()),
-            max_frame_size: 65532,
-            link_listener: (),
-        };
-        let interrupted = detached
-            .resume_on_session_until(&next_session, std::future::ready(()))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            interrupted.kind,
-            ReceiverResumeErrorKind::Interrupted
-        ));
         assert_eq!(
-            interrupted
-                .detached_recver
+            detached
                 .inner
                 .incomplete_transfer
                 .as_ref()
                 .unwrap()
                 .buffer
                 .as_slice(),
-            &[0, 0x53, 0x75, 0xa0, 2, 0]
+            &[0, 0x53, 0x75, 0xa0, 2, 0],
         );
-        assert!(matches!(
-            next_sent.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        drop(interrupted);
-        next_session.stop_and_join().await.unwrap();
         assert!(
             sent.try_recv().is_err(),
             "no second Detach or automatic disposition"

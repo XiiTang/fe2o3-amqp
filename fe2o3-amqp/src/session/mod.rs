@@ -29,7 +29,7 @@ use crate::{
         self, AttachmentId, IncomingChannel, InputHandle, LinkFlow, OutgoingChannel,
         OutputAttachment, OutputHandle,
     },
-    link::{attach_declined, LinkFrame, LinkRelay, LinkRelayError, RouteChange, SessionStopReason},
+    link::{LinkFrame, LinkRelay, LinkRelayError, RouteChange, SessionStopReason},
     util::Constant,
     Payload,
 };
@@ -450,7 +450,6 @@ pub struct Session {
 pub(crate) struct OutputLink {
     name: String,
     id: AttachmentId,
-    declined: bool,
 }
 
 #[derive(Debug)]
@@ -769,6 +768,13 @@ impl endpoint::Session for Session {
     }
 
     fn retire_links(&mut self, reason: SessionStopReason) {
+        self.link_by_input_handle
+            .retain(|_, relay| relay.retirement().is_none());
+        self.link_by_name.retain(|_, relay| {
+            relay
+                .as_ref()
+                .is_none_or(|relay| relay.retirement().is_none())
+        });
         for (_, (link, selected)) in self.retiring_links.drain() {
             link.finish(selected.unwrap_or_else(|| crate::link::LinkEnd::Session(reason.clone())));
         }
@@ -882,7 +888,6 @@ impl endpoint::Session for Session {
         entry.insert(OutputLink {
             name: link_name.clone(),
             id: attachment.id,
-            declined: false,
         });
         if let Some(retirement) = retirement {
             // CloseOnly retains the original observer across wire handle allocation.
@@ -978,26 +983,6 @@ impl endpoint::Session for Session {
         match self.link_by_name.get_mut(&attach.name) {
             Some(link) => match link.take() {
                 Some(mut relay) => {
-                    let declined = match &relay {
-                        LinkRelay::Sender { output_handle, .. }
-                            if attach_declined(&attach, &Role::Receiver) =>
-                        {
-                            Some(output_handle)
-                        }
-                        LinkRelay::Receiver { output_handle, .. }
-                            if attach_declined(&attach, &Role::Sender) =>
-                        {
-                            Some(output_handle)
-                        }
-                        _ => None,
-                    };
-                    if let Some(slot) = declined.and_then(|attachment| {
-                        self.link_name_by_output_handle
-                            .get_mut(attachment.handle.0 as usize)
-                            .filter(|slot| slot.id == attachment.id)
-                    }) {
-                        slot.declined = true;
-                    }
                     // Only Sender need to update the receiver settle mode
                     // because the sender needs to echo a disposition if
                     // rcv-settle-mode is 1
@@ -1198,14 +1183,7 @@ impl endpoint::Session for Session {
                 // If the link is in `close_pending`, this detach answers the
                 // one the link sent itself; otherwise the peer detached the
                 // link on its own.
-                let waiting = self.close_pending.remove(&output_handle);
-                let declined = self
-                    .link_name_by_output_handle
-                    .get(output_handle.handle.0 as usize)
-                    .is_some_and(|slot| slot.id == output_handle.id && slot.declined);
-                // A closing refusal answers its null Attach even if the
-                // interrupted local suspension Detach crossed it.
-                let remote_initiated = !waiting || (declined && detach.closed);
+                let remote_initiated = !self.close_pending.remove(&output_handle);
                 if !remote_initiated {
                     // Ordinary detach already released its allocation on send;
                     // a half-open one kept this exact name/relay until now.
@@ -1223,7 +1201,7 @@ impl endpoint::Session for Session {
                             Detach {
                                 handle: output_handle.clone().into(),
                                 closed: detach.closed,
-                                error: detach.error,
+                                error: None,
                             },
                             output_handle.id,
                         )));
@@ -1572,11 +1550,6 @@ impl endpoint::Session for Session {
             .link_name_by_output_handle
             .get(attachment.handle.0 as usize)
             .expect("the attachment still owns its output slot");
-        if expects_echo && !detach.closed && slot.declined {
-            // The null Attach already refused suspension. The relay still
-            // owns the peer's closing Detach and its matching closing reply.
-            return None;
-        }
         let pending_attach = expects_echo
             && self
                 .link_by_name

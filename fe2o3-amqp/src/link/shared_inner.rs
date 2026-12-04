@@ -10,8 +10,7 @@ use crate::{
 };
 
 use super::{
-    attach_declined, state::LinkState, DetachError, LinkExchangeError, LinkFrame, LinkRelay,
-    SessionStopReason,
+    state::LinkState, DetachError, LinkExchangeError, LinkFrame, LinkRelay, SessionStopReason,
 };
 
 pub(crate) trait LinkEndpointInner
@@ -343,56 +342,6 @@ where
     } else {
         inner.link_mut().on_detach_reply(detach)
     }
-}
-
-/// Start suspension immediately when interrupted. A late Attach is still
-/// correlated to this endpoint. A refusal leaves its closing Detach to the
-/// original owner and the Session relay.
-pub(super) async fn interrupt_resume<T>(
-    inner: &mut T,
-    peer_role: definitions::Role,
-    refusal: <T::Link as LinkAttach>::AttachError,
-) -> Result<Option<<T::Link as LinkAttach>::AttachError>, DetachError>
-where
-    T: LinkEndpointInner,
-    T::Link: LinkDetach<DetachError = DetachError>,
-    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
-{
-    if !matches!(
-        inner.link().local_state(),
-        LinkState::AttachSent | LinkState::IncompleteAttachSent
-    ) {
-        return inner.detach_with_error(None).await.map(|()| None);
-    }
-    inner.send_detach(false, None).await?;
-    loop {
-        match inner.reader_mut().recv().await {
-            Some(LinkFrame::Attach(attach)) if attach_declined(&attach, &peer_role) => {
-                return Ok(Some(refusal));
-            }
-            Some(LinkFrame::Detach(detach, _)) => {
-                return finish_nonclosing_detach(inner, detach).await.map(|()| None);
-            }
-            Some(_) => {}
-            None => return Err(detach_error_from_stop_reason(inner)),
-        }
-    }
-}
-
-/// The Session already owns the reply to this peer-initiated exchange.
-pub(super) async fn finish_refused_resume<T>(inner: &mut T) -> Result<(), DetachError>
-where
-    T: LinkEndpointInner,
-    T::Link: LinkDetach<DetachError = DetachError>,
-    <T::Link as LinkAttach>::AttachError: From<AllocLinkError> + Sync,
-{
-    let detach = recv_remote_detach(inner).await?;
-    if !detach.closed {
-        // The remote Attach supplied no terminus. Suspension is unproved.
-        return Err(DetachError::IllegalState);
-    }
-    inner.link_mut().apply_remote_detach_outcome(detach)?;
-    Ok(())
 }
 
 /// Reallocate and validate an Attach without reconciling unsettled deliveries.

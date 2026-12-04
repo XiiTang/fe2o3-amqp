@@ -30,8 +30,11 @@ pub(crate) enum LinkFrame {
     },
     Disposition(Disposition, AttachmentId),
     Detach(Detach, AttachmentId),
-    // Session input only. The reply is used solely to start CloseOnly.
-    CloseObserved(super::LinkEndObserver, tokio::sync::oneshot::Sender<()>),
+    // Session input only. Progress follows output admission and a crossed reply.
+    CloseObserved(
+        super::LinkEndObserver,
+        tokio::sync::watch::Sender<crate::session::CloseProgress>,
+    ),
 
     #[cfg(feature = "transaction")]
     /// Indicating to the receiver that Txn controller side is requesting for

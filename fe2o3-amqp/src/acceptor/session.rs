@@ -669,9 +669,9 @@ impl endpoint::Session for ListenerSession {
     fn on_observed_close(
         &mut self,
         link: &crate::link::LinkEndObserver,
-        crossed: tokio::sync::oneshot::Sender<()>,
+        progress: tokio::sync::watch::Sender<crate::session::CloseProgress>,
     ) -> Option<SessionFrame> {
-        self.session.on_observed_close(link, crossed)
+        self.session.on_observed_close(link, progress)
     }
 
     fn on_outgoing_detach(

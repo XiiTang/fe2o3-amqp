@@ -513,8 +513,8 @@ where
                 .session
                 .on_outgoing_detach(detach, attachment, true)
                 .map(SessionOutgoingItem::SingleFrame),
-            LinkFrame::CloseObserved(link, crossed) => {
-                if let Some(frame) = self.session.on_observed_close(&link, crossed) {
+            LinkFrame::CloseObserved(link, progress) => {
+                if let Some(frame) = self.session.on_observed_close(&link, progress.clone()) {
                     send_outgoing_item(
                         &self.outgoing,
                         SessionOutgoingItem::SingleFrame(frame),
@@ -522,6 +522,7 @@ where
                     )
                     .await?;
                     link.mark_close_dispatched();
+                    progress.send_replace(super::CloseProgress::Dispatched);
                 }
                 None
             }
@@ -1359,17 +1360,26 @@ mod detached_attachment_tests {
             if peer_first {
                 h.peer_detaches().await;
             }
-            let (crossed, wait) = oneshot::channel();
-            h.handle(LinkFrame::CloseObserved(link.clone(), crossed))
+            use crate::session::CloseProgress;
+            let (progress, wait) = tokio::sync::watch::channel(CloseProgress::Pending);
+            h.handle(LinkFrame::CloseObserved(link.clone(), progress))
                 .await;
             assert_eq!(link.close_dispatched(), !peer_first);
+            assert_eq!(
+                *wait.borrow(),
+                if peer_first {
+                    CloseProgress::Pending
+                } else {
+                    CloseProgress::Dispatched
+                },
+            );
             if !peer_first {
                 h.peer_detaches().await;
             }
             assert!(matches!(link.end(), Some(crate::link::LinkEnd::Detach {
                 remote_initiated, ..
             }) if *remote_initiated == peer_first));
-            assert!(wait.await.is_err());
+            assert!(!crate::session::DispatchedClose(wait).crossed().await);
             assert!(matches!(
                 h.written.try_recv().unwrap().body,
                 SessionFrameBody::Detach(Detach { closed: true, .. })
@@ -1390,9 +1400,11 @@ mod detached_attachment_tests {
             ))
             .await
             .unwrap();
-        let (crossed, wait) = oneshot::channel();
-        h.handle(LinkFrame::CloseObserved(link.clone(), crossed))
+        use crate::session::CloseProgress;
+        let (progress, wait) = tokio::sync::watch::channel(CloseProgress::Pending);
+        h.handle(LinkFrame::CloseObserved(link.clone(), progress))
             .await;
+        assert_eq!(*wait.borrow(), CloseProgress::Dispatched);
         h.engine
             .on_incoming(SessionFrame::new(
                 0u16,
@@ -1404,7 +1416,7 @@ mod detached_attachment_tests {
             ))
             .await
             .unwrap();
-        assert!(wait.await.is_ok());
+        assert!(crate::session::DispatchedClose(wait).crossed().await);
         assert!(link.end().is_none());
         assert!(matches!(
             h._link_inboxes[0].try_recv(),

@@ -1642,11 +1642,13 @@ also cannot be addressed by looking up a link name.
 A bound Close signal enters the original Session's ordinary link output queue.
 The Session resolves the exact retirement observer, sends the closing Detach
 only for that still-current attachment and marks dispatch after connection
-output accepts it. The original retirement report supplies the result even
-when the caller's wait ends. A non-closing reply transfers control to the
-existing CloseOnly handshake through the original endpoint. Normal Close
-needs neither a borrowed endpoint nor a second receipt. Native users of
-the upstream endpoint operations retain their existing behavior.
+output accepts it. For a receiving link this receipt lets the original
+actor account for input while it awaits Detach. A request that loses before
+dispatch cannot start that Close parser or select its error. The original
+retirement report supplies the result even when the caller's wait ends.
+A non-closing reply on the same receipt transfers control to the existing
+CloseOnly handshake through the original endpoint. Native users of the
+upstream endpoint operations retain their existing behavior.
 
 The Session harness checks both orders of a peer Detach and a Close request.
 It checks the exact dispatch fact, the selected end and the wire frame count.

@@ -183,7 +183,7 @@ pub(crate) trait Session {
     fn on_observed_close(
         &mut self,
         link: &crate::link::LinkEndObserver,
-        crossed: tokio::sync::oneshot::Sender<()>,
+        progress: tokio::sync::watch::Sender<crate::session::CloseProgress>,
     ) -> Option<SessionFrame>;
 
     /// Send a detach frame out and release the link's bookkeeping.

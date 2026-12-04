@@ -18,6 +18,7 @@ use tokio::{
     sync::{
         mpsc::{self},
         oneshot::{self, error::TryRecvError},
+        watch,
     },
     task::JoinHandle,
 };
@@ -124,17 +125,40 @@ pub struct LinkClose {
     link: crate::link::LinkEndObserver,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseProgress {
+    Pending,
+    Dispatched,
+    Crossed,
+}
+
+/// The original Session admitted the closing Detach to connection output.
+pub struct DispatchedClose(watch::Receiver<CloseProgress>);
+
+impl DispatchedClose {
+    /// Wait for the non-closing reply that requires the original endpoint's
+    /// CloseOnly continuation. A final link end closes this wait.
+    pub async fn crossed(mut self) -> bool {
+        self.0
+            .wait_for(|progress| *progress == CloseProgress::Crossed)
+            .await
+            .is_ok()
+    }
+}
+
 impl LinkClose {
-    /// Request a closing Detach from the Session. Returns true only if the
-    /// peer's non-closing reply requires the endpoint's existing CloseOnly
-    /// exchange. In every other case the original retirement reports the end.
-    pub async fn request(&self) -> bool {
-        let (crossed, wait) = oneshot::channel();
-        let _ = self
-            .outgoing
-            .send(LinkFrame::CloseObserved(self.link.clone(), crossed))
-            .await;
-        wait.await.is_ok()
+    /// Request a closing Detach from the original Session. Returns a dispatcher
+    /// receipt only when this exact request reached connection output.
+    pub async fn request(&self) -> Option<DispatchedClose> {
+        let (progress, mut wait) = watch::channel(CloseProgress::Pending);
+        self.outgoing
+            .send(LinkFrame::CloseObserved(self.link.clone(), progress))
+            .await
+            .ok()?;
+        wait.wait_for(|progress| *progress != CloseProgress::Pending)
+            .await
+            .ok()?;
+        Some(DispatchedClose(wait))
     }
 
     /// Whether the Session admitted this Close's Detach to connection output.
@@ -495,7 +519,7 @@ pub struct Session {
 pub(crate) struct RetiringLink {
     owner: crate::link::LinkRetirement,
     peer: Option<(crate::link::LinkEnd, LinkRelay<OutputAttachment>)>,
-    crossed: Option<oneshot::Sender<()>>,
+    close_progress: Option<watch::Sender<CloseProgress>>,
 }
 
 impl RetiringLink {
@@ -953,7 +977,7 @@ impl endpoint::Session for Session {
                 RetiringLink {
                     owner: retirement,
                     peer: None,
-                    crossed: None,
+                    close_progress: None,
                 },
             );
         }
@@ -1278,7 +1302,7 @@ impl endpoint::Session for Session {
                     let crossed = if detach.closed {
                         None
                     } else {
-                        retiring.crossed.take()
+                        retiring.close_progress.take()
                     };
                     if detach.closed {
                         self.finish_link(
@@ -1296,7 +1320,7 @@ impl endpoint::Session for Session {
                     {
                         self.finish_link(output_handle.id, LinkEnd::Abandoned);
                     } else if let Some(crossed) = crossed {
-                        let _ = crossed.send(());
+                        crossed.send_replace(CloseProgress::Crossed);
                     }
                     return Ok(None);
                 }
@@ -1599,7 +1623,7 @@ impl endpoint::Session for Session {
     fn on_observed_close(
         &mut self,
         link: &crate::link::LinkEndObserver,
-        crossed: tokio::sync::oneshot::Sender<()>,
+        progress: watch::Sender<CloseProgress>,
     ) -> Option<SessionFrame> {
         if link.close_dispatched() {
             return None;
@@ -1630,7 +1654,7 @@ impl endpoint::Session for Session {
         self.retiring_links
             .get_mut(&id)
             .expect("the original observed link")
-            .crossed = Some(crossed);
+            .close_progress = Some(progress);
         Some(frame)
     }
 

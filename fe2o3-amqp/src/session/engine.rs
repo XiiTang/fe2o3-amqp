@@ -1226,6 +1226,14 @@ mod detached_attachment_tests {
     }
     impl Harness {
         fn allocate(&mut self, name: &str) -> OutputAttachment {
+            self.allocate_with_end(name, None)
+        }
+
+        fn allocate_with_end(
+            &mut self,
+            name: &str,
+            observer: Option<crate::link::LinkEndObserver>,
+        ) -> OutputAttachment {
             let (tx, inbox) = mpsc::channel(4);
             self._link_inboxes.push(inbox);
             let flow = Arc::new(LinkFlowState::sender(LinkFlowStateInner {
@@ -1236,10 +1244,14 @@ mod detached_attachment_tests {
                 drain: false,
                 properties: None,
             }));
+            let store = Arc::new(Store::new(None, None).unwrap());
+            if let Some(observer) = observer {
+                store.observe_link_end(observer);
+            }
             let relay = LinkRelay::new_sender(
                 tx,
                 Producer::new(Arc::new(tokio::sync::Notify::new()), flow),
-                Arc::new(Store::new(None, None).unwrap()),
+                store,
             );
             self.engine
                 .session
@@ -1297,6 +1309,121 @@ mod detached_attachment_tests {
                 .await
                 .unwrap();
         }
+    }
+
+    fn remote_attach(name: &str) -> fe2o3_amqp_types::performatives::Attach {
+        fe2o3_amqp_types::performatives::Attach {
+            name: name.into(),
+            role: fe2o3_amqp_types::definitions::Role::Receiver,
+            handle: 0u32.into(),
+            snd_settle_mode: Default::default(),
+            rcv_settle_mode: Default::default(),
+            source: None,
+            target: None,
+            unsettled: None,
+            incomplete_unsettled: false,
+            initial_delivery_count: None,
+            max_message_size: None,
+            offered_capabilities: None,
+            desired_capabilities: None,
+            properties: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn observed_detach_replies_with_the_peer_flag_and_releases_the_original_name() {
+        for closed in [false, true] {
+            let mut h = harness();
+            let observer = crate::link::LinkEndObserver::new(|_| {});
+            h.allocate_with_end("original", Some(observer.clone()));
+            h.engine
+                .on_incoming(SessionFrame::new(
+                    0u16,
+                    SessionFrameBody::Attach(remote_attach("original")),
+                ))
+                .await
+                .unwrap();
+            let received = Detach {
+                handle: 0u32.into(),
+                closed,
+                error: None,
+            };
+            h.engine
+                .on_incoming(SessionFrame::new(0u16, SessionFrameBody::Detach(received)))
+                .await
+                .unwrap();
+            assert!(
+                matches!(observer.end(), Some(crate::link::LinkEnd::Detach { detach, remote_initiated: true }) if detach.closed == closed)
+            );
+            assert!(
+                matches!(h.written.try_recv().unwrap().body, SessionFrameBody::Detach(detach) if detach.closed == closed)
+            );
+            let new = h.allocate("original");
+            assert_eq!(new.handle, crate::endpoint::OutputHandle(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn occupied_handle_keeps_both_original_links_for_session_retirement() {
+        let mut h = harness();
+        let first = crate::link::LinkEndObserver::new(|_| {});
+        let second = crate::link::LinkEndObserver::new(|_| {});
+        let installed = h.allocate_with_end("installed", Some(first.clone()));
+        h.allocate_with_end("candidate", Some(second.clone()));
+        h.engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Attach(remote_attach("installed")),
+            ))
+            .await
+            .unwrap();
+        let occupied = h
+            .engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Attach(remote_attach("candidate")),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(occupied, SessionInnerError::HandleInUse));
+        assert_eq!(
+            h.engine.session.link_by_input_handle[&InputHandle(0)].attachment_id(),
+            installed.id
+        );
+        assert!(matches!(
+            h._link_inboxes[1].try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(h);
+        assert!(matches!(
+            first.end(),
+            Some(crate::link::LinkEnd::Session(_))
+        ));
+        assert!(matches!(
+            second.end(),
+            Some(crate::link::LinkEnd::Session(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn refused_attach_forward_remains_owned_by_the_session() {
+        let mut h = harness();
+        let observer = crate::link::LinkEndObserver::new(|_| {});
+        h.allocate_with_end("gone", Some(observer.clone()));
+        drop(h._link_inboxes.pop().unwrap());
+        assert!(h
+            .engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Attach(remote_attach("gone"))
+            ))
+            .await
+            .is_err());
+        drop(h);
+        assert!(matches!(
+            observer.end(),
+            Some(crate::link::LinkEnd::Session(_))
+        ));
     }
 
     fn transfer(attachment: AttachmentId, tag: u8, permit: &Arc<Semaphore>) -> LinkFrame {

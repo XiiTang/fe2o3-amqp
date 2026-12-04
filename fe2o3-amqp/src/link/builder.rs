@@ -852,10 +852,3 @@ cfg_transaction! {
         }
     }
 }
-
-#[cfg(test)]
-mod suspension_tests {
-    use super::*;
-    use crate::link::{unsettled_store::Store, LinkFrame};
-    use fe2o3_amqp_types::performatives::Detach;
-}

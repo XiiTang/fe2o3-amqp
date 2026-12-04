@@ -907,6 +907,10 @@ impl endpoint::Session for Session {
         link_relay: LinkRelay<()>,
         input_handle: InputHandle,
     ) -> Result<OutputAttachment, Self::AllocError> {
+        if self.link_by_input_handle.contains_key(&input_handle) {
+            // The listener projects this existing collision refusal to HandleInUse.
+            return Err(AllocLinkError::DuplicatedLinkName);
+        }
         match self.allocate_link(link_name, None) {
             Ok(attachment) => {
                 let value = link_relay.with_output_handle(attachment.clone());
@@ -994,10 +998,9 @@ impl endpoint::Session for Session {
                         *receiver_settle_mode = attach.rcv_settle_mode.clone();
                     }
 
-                    if let Err(error) = relay.send(LinkFrame::Attach(attach)).await {
-                        self.finish_link(relay.attachment_id(), crate::link::LinkEnd::Abandoned);
-                        return Err(error.into());
-                    }
+                    // The Session entry keeps its retirement duty if forwarding
+                    // fails or the engine stops during this handoff.
+                    relay.send(LinkFrame::Attach(attach)).await?;
                     self.install_relay(input_handle, relay);
 
                     Ok(())
@@ -1623,8 +1626,13 @@ impl Session {
 
 impl Session {
     fn install_relay(&mut self, input: InputHandle, relay: LinkRelay<OutputAttachment>) {
-        if let Some(retired) = self.link_by_input_handle.insert(input, relay) {
-            self.retire_attachment_routes(retired.attachment_id());
+        match self.link_by_input_handle.entry(input) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(relay);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                unreachable!("incoming handle checked before accepting an Attach")
+            }
         }
     }
 

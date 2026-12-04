@@ -1184,7 +1184,7 @@ mod detached_attachment_tests {
         Payload,
     };
     use fe2o3_amqp_types::performatives::{Detach, Flow, Transfer};
-    use tokio::sync::{oneshot, Semaphore};
+    use tokio::sync::Semaphore;
 
     #[derive(Clone, Copy, Debug)]
     enum Stale {

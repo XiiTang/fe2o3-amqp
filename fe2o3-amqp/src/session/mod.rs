@@ -133,6 +133,7 @@ pub(crate) enum CloseProgress {
 }
 
 /// The original Session admitted the closing Detach to connection output.
+#[derive(Debug)]
 pub struct DispatchedClose(watch::Receiver<CloseProgress>);
 
 impl DispatchedClose {

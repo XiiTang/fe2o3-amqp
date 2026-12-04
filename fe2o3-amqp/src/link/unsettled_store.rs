@@ -125,8 +125,8 @@ impl<T> Store<T> {
             entries.bytes = 0;
             (error, entries.map.take())
         };
-        report();
         self.release_population();
+        report();
         self.revision
             .send_modify(|revision| *revision = revision.wrapping_add(1));
         for (_, delivery) in pending.into_iter().flatten() {
@@ -807,25 +807,29 @@ mod retirement_tests {
     use super::*;
 
     #[test]
-    fn retirement_reports_before_releasing_the_link_slot() {
-        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = slots.clone().try_acquire_owned().unwrap();
-        let store = Store::<UnsettledMessage>::with_population(None, None, Some(permit)).unwrap();
-        let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let report = reported.clone();
-        let observed_slots = slots.clone();
-        let observer = crate::link::LinkEndObserver::new(move |_| {
-            assert_eq!(observed_slots.available_permits(), 0);
-            report.store(true, std::sync::atomic::Ordering::Release);
-        });
-        store.observe_link_end(observer.clone());
-        crate::link::LinkRetirement::Sender(std::sync::Arc::new(store))
-            .finish(crate::link::LinkEnd::Abandoned);
-        assert!(reported.load(std::sync::atomic::Ordering::Acquire));
-        assert!(matches!(
-            observer.end(),
-            Some(crate::link::LinkEnd::Abandoned)
-        ));
-        assert_eq!(slots.available_permits(), 1);
+    fn the_reporter_can_take_the_retired_links_slot() {
+        use crate::link::{LinkEnd, LinkEndObserver, LinkRetirement};
+        use std::sync::Arc;
+        for receiver in [false, true] {
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = slots.clone().try_acquire_owned().unwrap();
+            let observer = LinkEndObserver::new(move |_| {
+                let _replacement = slots
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("reusable at publication");
+            });
+            let retiring = if receiver {
+                let store = Store::with_population(None, None, Some(permit)).unwrap();
+                store.observe_link_end(observer.clone());
+                LinkRetirement::Receiver(Arc::new(store))
+            } else {
+                let store = Store::with_population(None, None, Some(permit)).unwrap();
+                store.observe_link_end(observer.clone());
+                LinkRetirement::Sender(Arc::new(store))
+            };
+            retiring.finish(LinkEnd::Abandoned);
+            assert!(matches!(observer.end(), Some(LinkEnd::Abandoned)));
+        }
     }
 }

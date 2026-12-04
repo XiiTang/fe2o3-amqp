@@ -352,8 +352,8 @@ impl LinkRetirement {
                 store.retire(error, || observer.retire(end));
             }
             Self::Receiver(store) => {
-                observer.retire(end);
                 store.release_population();
+                observer.retire(end);
             }
         }
     }

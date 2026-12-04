@@ -1060,20 +1060,12 @@ policy or second outcome cell was added. Session's construction-bound capacity
 reporter runs synchronously before its normal resource-limit End, and detached
 read-only checks expose the same immutable Store for adapter admission.
 
-Regression fixture: `tests/detached_link_frames.rs::
-interrupted_resume_consumes_the_late_attach_and_returns_resumable_custody` calls
-one shared scripted peer in `tests/support/interrupted_resume.rs`. Its private
-Store wrapper `link::cleanup_capacity_tests::
-admitted_resume_cleanup_outlives_interrupt_and_cap` uses real checked Store
-registration/insertion, with no public test hook. Both roles, real interrupt and
-paused-clock timeout cover held original Attach/first Detach before allocation,
-CloseOnly Attach and final closing Detach answers. They assert retained custody
-through cap, actual completion/Session failure, irreversible cap after clear,
-no business replay or Accepted/Rejected inferred from teardown Attach, and keep
-a previously confirmed delivery's real result. The noncrossed later explicit
-resume, pre-dispatch and actual peer cleanup-error arms remain. Both old endpoint
-Detach-cap early-return tests and obsolete relay early-drop assertions are gone;
-no ordering-only replacements were added.
+Current witnesses include the Sender and Receiver
+`detach_reattaches_and_closes_on_simultaneous_close` tests and
+`session_exit_retires_the_original_link_during_crossed_close_reallocation`.
+They cover the existing CloseOnly exchange and the Session exit between
+its two allocations. The removed interrupted Resume fixture no longer
+exercises a Boundless operation.
 
 Validated source tip: 2dd8f15a. On macOS Darwin 27.2.0 arm64, the following
 commands ran through build-slot. Tests and strict Clippy use Rust 1.97.0;
@@ -1597,15 +1589,20 @@ The Session owns the observer and Store through allocation, forwarded
 Attach, claimed Close, and destruction. Existing unobserved link behavior
 remains available to native users.
 
-The native Store takes unanswered settlements and publishes the checked
-retirement before waking them. Its population slot returns at retirement
-even when the endpoint's backing has another owner. Upstream has no
-Boundless Store population permit. The stopped-input receiver uses the
+The native Sender Store closes and takes unanswered settlements before
+returning the population permit. The retired Receiver route also returns
+its permit while retaining the Store for stopped input. Both make the
+slot available before invoking the retirement reporter, so a Program
+that immediately attaches after observing the end can reuse it at the cap.
+The report still precedes the Sender settlement wakes. Upstream releases
+its handle through Session Detach handling and has no Boundless Store
+population permit. The stopped-input receiver uses the
 exact retired link as proof of finite input when the Session survives.
 Boundless uses these paths in the AMQP 1.0 Attach, Send, receive and
 Coordinator owners.
 
-The Store regression checks publication before the permit returns.
+The Store regression `the_reporter_can_take_the_retired_links_slot`
+acquires the replacement permit from inside the observer for both roles.
 The Session harness asserts matching flags, release of the original name,
 refused Attach forwarding, and custody through occupied input Handle
 refusal. Its sink keeps the old producer through retirement publication,

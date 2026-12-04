@@ -36,14 +36,6 @@ impl std::fmt::Debug for ControlAttachment {
     }
 }
 
-/// Incoming-frame fences from the fixed owner of this command.
-pub trait ControlProbe: Send + Sync {
-    /// Capture a fence after all command fragments were admitted.
-    fn dispatch_fence(&self) -> u64;
-    /// The matching observed Detach sequence, if available.
-    fn detach_sequence(&self, attachment: &ControlAttachment) -> Option<u64>;
-}
-
 /// Read-only native dispatch and answer provenance for one control request.
 #[derive(Clone)]
 pub struct ControlReceipt {
@@ -52,8 +44,7 @@ pub struct ControlReceipt {
 #[derive(Clone)]
 struct ControlReceiptFacts {
     attachment: Option<ControlAttachment>,
-    complete_fence: Option<u64>,
-    detach_sequence: Option<u64>,
+    complete: bool,
     answered: Option<DeliveryState>,
 }
 impl std::fmt::Debug for ControlReceipt {
@@ -68,17 +59,9 @@ impl ControlReceipt {
     pub fn attachment(&self) -> Option<&ControlAttachment> {
         self.facts.attachment.as_ref()
     }
-    /// Incoming fence after final admission.
-    pub fn complete_fence(&self) -> Option<u64> {
-        self.facts.complete_fence
-    }
-    /// Whether the final command fragment was admitted.
+    /// Whether the final command fragment was admitted to local link output.
     pub fn complete(&self) -> bool {
-        self.facts.complete_fence.is_some()
-    }
-    /// The fixed attachment's observed Detach sequence.
-    pub fn detach_sequence(&self) -> Option<u64> {
-        self.facts.detach_sequence
+        self.facts.complete
     }
     /// The actual terminal disposition accepted by the native unsettled owner.
     pub fn answered(&self) -> Option<&DeliveryState> {
@@ -90,7 +73,6 @@ impl ControlReceipt {
 #[derive(Clone)]
 pub struct ControlTracker(Arc<ControlTrackingState>);
 struct ControlTrackingState {
-    probe: Arc<dyn ControlProbe>,
     snapshot: std::sync::Mutex<ControlReceipt>,
     #[cfg(test)]
     after_answer: std::sync::Mutex<Option<AfterAnswer>>,
@@ -102,32 +84,26 @@ impl std::fmt::Debug for ControlTracker {
         f.debug_struct("ControlTracker").finish_non_exhaustive()
     }
 }
-impl ControlTracker {
-    /// Fix the original command's probe before dispatch; it cannot be replaced.
-    pub fn new(probe: Arc<dyn ControlProbe>) -> Self {
+impl Default for ControlTracker {
+    fn default() -> Self {
         Self(Arc::new(ControlTrackingState {
-            probe,
             #[cfg(test)]
             after_answer: std::sync::Mutex::new(None),
             snapshot: std::sync::Mutex::new(ControlReceipt {
                 facts: Box::new(ControlReceiptFacts {
                     attachment: None,
-                    complete_fence: None,
-                    detach_sequence: None,
+                    complete: false,
                     answered: None,
                 }),
             }),
         }))
     }
-    /// Snapshot provenance without holding the snapshot lock while calling the probe.
+}
+
+impl ControlTracker {
+    /// Snapshot the original command's local admission and checked answer.
     pub fn receipt(&self) -> ControlReceipt {
-        let mut receipt = self.0.snapshot.lock().unwrap().clone();
-        receipt.facts.detach_sequence = receipt
-            .facts
-            .attachment
-            .as_ref()
-            .and_then(|a| self.0.probe.detach_sequence(a));
-        receipt
+        self.0.snapshot.lock().unwrap().clone()
     }
     pub(crate) fn first_admitted(&self, attachment: crate::endpoint::AttachmentId) {
         let mut snapshot = self.0.snapshot.lock().unwrap();
@@ -138,13 +114,12 @@ impl ControlTracker {
         snapshot.facts.attachment = Some(ControlAttachment(attachment));
     }
     pub(crate) fn complete_admitted(&self) {
-        let fence = self.0.probe.dispatch_fence();
         let mut snapshot = self.0.snapshot.lock().unwrap();
         assert!(
-            snapshot.facts.attachment.is_some() && snapshot.facts.complete_fence.is_none(),
+            snapshot.facts.attachment.is_some() && !snapshot.facts.complete,
             "one complete admission per request"
         );
-        snapshot.facts.complete_fence = Some(fence);
+        snapshot.facts.complete = true;
     }
     pub(crate) fn answered_state(&self, state: &DeliveryState) {
         if !state.is_terminal() {
@@ -784,22 +759,13 @@ mod tests {
         performatives::{Attach, Detach},
     };
     use std::sync::{
-        atomic::{AtomicU64, AtomicUsize},
+        atomic::AtomicUsize,
         OnceLock,
     };
     use tokio::sync::{mpsc, Notify};
 
-    struct Probe(AtomicU64);
-    impl ControlProbe for Probe {
-        fn dispatch_fence(&self) -> u64 {
-            self.0.fetch_add(1, Ordering::AcqRel)
-        }
-        fn detach_sequence(&self, _: &ControlAttachment) -> Option<u64> {
-            Some(2)
-        }
-    }
     fn tracking() -> ControlTracker {
-        ControlTracker::new(Arc::new(Probe(AtomicU64::new(0))))
+        ControlTracker::default()
     }
     fn fixture(
         max_frame: usize,
@@ -1054,7 +1020,7 @@ mod tests {
                 );
                 assert!(!dispatched.load(Ordering::Acquire));
                 assert!(tracker.receipt().attachment().is_none());
-                assert!(tracker.receipt().complete_fence().is_none());
+                assert!(!tracker.receipt().complete());
                 assert!(tracker.receipt().answered().is_none());
                 assert!(sent.try_recv().is_err());
                 assert!(controller.inner.try_lock().is_ok());
@@ -1139,7 +1105,7 @@ mod tests {
                     let receipt = tracker.receipt();
                     assert!(receipt.attachment().is_some());
                     assert!(!receipt.complete());
-                    assert!(receipt.complete_fence().is_none());
+                    assert!(!receipt.complete());
                     let error = with_error.then(|| {
                         definitions::Error::new(
                             fe2o3_amqp_types::transaction::TransactionError::Rollback,

@@ -1713,3 +1713,14 @@ Coordinator owners.
 The Store regression checks publication before the permit returns.
 Boundless's closing-path regressions exercise matching flags, exact name
 and Store release, and reconnect while the original Reply is full.
+
+## Keep only checked Coordinator receipt provenance
+
+Upstream reports the checked command disposition on the sender’s request.
+The bounded fork retains that disposition on its original tracked receipt
+across caller cutoff. Local output admission, even of a complete command,
+does not prove the Session could send it. A zero Session window can retain the
+Transfer locally while a Detach arrives. The ingress sequence and final
+admission fence therefore cannot establish a rejected command and are removed.
+The original receipt retains separate partial and complete admission for
+regressions and keeps the checked terminal disposition.

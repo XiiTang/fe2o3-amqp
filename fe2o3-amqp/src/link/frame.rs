@@ -30,6 +30,8 @@ pub(crate) enum LinkFrame {
     },
     Disposition(Disposition, AttachmentId),
     Detach(Detach, AttachmentId),
+    // Session input only. The reply is used solely to start CloseOnly.
+    CloseObserved(super::LinkEndObserver, tokio::sync::oneshot::Sender<()>),
 
     #[cfg(feature = "transaction")]
     /// Indicating to the receiver that Txn controller side is requesting for
@@ -69,6 +71,7 @@ impl std::fmt::Debug for LinkFrame {
                 .field(arg1)
                 .finish(),
             Self::Detach(arg0, arg1) => f.debug_tuple("Detach").field(arg0).field(arg1).finish(),
+            Self::CloseObserved(link, _) => f.debug_tuple("CloseObserved").field(link).finish(),
             #[cfg(feature = "transaction")]
             Self::Acquisition(arg0) => f.debug_tuple("Acquisition").field(arg0).finish(),
         }

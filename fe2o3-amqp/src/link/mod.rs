@@ -272,6 +272,7 @@ pub struct LinkEndObserver(Arc<LinkEndObservation>);
 
 struct LinkEndObservation {
     end: OnceLock<LinkEnd>,
+    close_dispatched: std::sync::atomic::AtomicBool,
     report: Arc<dyn Fn(&LinkEnd) + Send + Sync>,
     admit: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -297,6 +298,7 @@ impl LinkEndObserver {
     ) -> Self {
         Self(Arc::new(LinkEndObservation {
             end: OnceLock::new(),
+            close_dispatched: std::sync::atomic::AtomicBool::new(false),
             report: Arc::new(report),
             admit: Box::new(admit),
         }))
@@ -309,6 +311,18 @@ impl LinkEndObserver {
     /// The reason selected by the Session before it invokes the reporter.
     pub fn end(&self) -> Option<&LinkEnd> {
         self.0.end.get()
+    }
+
+    pub(crate) fn mark_close_dispatched(&self) {
+        self.0
+            .close_dispatched
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn close_dispatched(&self) -> bool {
+        self.0
+            .close_dispatched
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {

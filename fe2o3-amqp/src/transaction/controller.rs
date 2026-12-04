@@ -270,6 +270,21 @@ impl Controller {
         link::shared_inner::close_exact(inner, false, &mut before).await
     }
 
+    /// Finish an already dispatched Session Close after a non-closing reply.
+    pub async fn finish_crossed_close<F, G, E>(
+        &self,
+        mut before: F,
+    ) -> Result<(), link::LinkExchangeError<SenderAttachError, E>>
+    where
+        F: FnMut() -> Result<G, E> + Send,
+        G: Send,
+        E: Send,
+    {
+        let mut guard = self.inner.lock().await;
+        let inner = guard.as_mut().expect("retained controller");
+        link::shared_inner::close_exact(inner, true, &mut before).await
+    }
+
     /// Creates a new builder for controller
     pub fn builder() -> link::builder::Builder<
         role::SenderMarker,
@@ -758,10 +773,7 @@ mod tests {
         messaging::TargetArchetype,
         performatives::{Attach, Detach},
     };
-    use std::sync::{
-        atomic::AtomicUsize,
-        OnceLock,
-    };
+    use std::sync::{atomic::AtomicUsize, OnceLock};
     use tokio::sync::{mpsc, Notify};
 
     fn tracking() -> ControlTracker {

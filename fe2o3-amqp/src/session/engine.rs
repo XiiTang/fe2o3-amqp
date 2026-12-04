@@ -512,6 +512,18 @@ where
                 .session
                 .on_outgoing_detach(detach, attachment, true)
                 .map(SessionOutgoingItem::SingleFrame),
+            LinkFrame::CloseObserved(link, crossed) => {
+                if let Some(frame) = self.session.on_observed_close(&link, crossed) {
+                    send_outgoing_item(
+                        &self.outgoing,
+                        SessionOutgoingItem::SingleFrame(frame),
+                        self.session.connection_stop_reason(),
+                    )
+                    .await?;
+                    link.mark_close_dispatched();
+                }
+                None
+            }
 
             #[cfg(feature = "transaction")]
             LinkFrame::Acquisition(_) => {
@@ -1328,6 +1340,79 @@ mod detached_attachment_tests {
             desired_capabilities: None,
             properties: None,
         }
+    }
+
+    #[tokio::test]
+    async fn observed_close_marks_only_the_detach_admitted_by_the_session() {
+        for peer_first in [true, false] {
+            let mut h = harness();
+            let link = crate::link::LinkEndObserver::new(|_| {});
+            h.allocate_with_end("observed-close", Some(link.clone()));
+            h.engine
+                .on_incoming(SessionFrame::new(
+                    0u16,
+                    SessionFrameBody::Attach(remote_attach("observed-close")),
+                ))
+                .await
+                .unwrap();
+            if peer_first {
+                h.peer_detaches().await;
+            }
+            let (crossed, wait) = oneshot::channel();
+            h.handle(LinkFrame::CloseObserved(link.clone(), crossed))
+                .await;
+            assert_eq!(link.close_dispatched(), !peer_first);
+            if !peer_first {
+                h.peer_detaches().await;
+            }
+            assert!(matches!(link.end(), Some(crate::link::LinkEnd::Detach {
+                remote_initiated, ..
+            }) if *remote_initiated == peer_first));
+            assert!(wait.await.is_err());
+            assert!(matches!(
+                h.written.try_recv().unwrap().body,
+                SessionFrameBody::Detach(Detach { closed: true, .. })
+            ));
+            assert!(h.written.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn observed_close_calls_the_original_continuation_only_for_a_crossed_reply() {
+        let mut h = harness();
+        let link = crate::link::LinkEndObserver::new(|_| {});
+        h.allocate_with_end("crossed-close", Some(link.clone()));
+        h.engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Attach(remote_attach("crossed-close")),
+            ))
+            .await
+            .unwrap();
+        let (crossed, wait) = oneshot::channel();
+        h.handle(LinkFrame::CloseObserved(link.clone(), crossed))
+            .await;
+        h.engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Detach(Detach {
+                    handle: 0u32.into(),
+                    closed: false,
+                    error: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(wait.await.is_ok());
+        assert!(link.end().is_none());
+        assert!(matches!(
+            h._link_inboxes[0].try_recv(),
+            Ok(LinkFrame::Attach(_))
+        ));
+        assert!(matches!(
+            h._link_inboxes[0].try_recv(),
+            Ok(LinkFrame::Detach(Detach { closed: false, .. }, _))
+        ));
     }
 
     #[tokio::test]

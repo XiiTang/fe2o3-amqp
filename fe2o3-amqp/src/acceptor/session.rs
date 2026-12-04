@@ -666,6 +666,14 @@ impl endpoint::Session for ListenerSession {
             .on_outgoing_disposition(disposition, attachment)
     }
 
+    fn on_observed_close(
+        &mut self,
+        link: &crate::link::LinkEndObserver,
+        crossed: tokio::sync::oneshot::Sender<()>,
+    ) -> Option<SessionFrame> {
+        self.session.on_observed_close(link, crossed)
+    }
+
     fn on_outgoing_detach(
         &mut self,
         detach: Detach,

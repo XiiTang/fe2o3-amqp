@@ -117,7 +117,42 @@ impl<R> Drop for SessionHandle<R> {
     }
 }
 
+/// A Close request for one original link on its original Session.
+#[derive(Clone)]
+pub struct LinkClose {
+    outgoing: transfer_queue::Sender,
+    link: crate::link::LinkEndObserver,
+}
+
+impl LinkClose {
+    /// Request a closing Detach from the Session. Returns true only if the
+    /// peer's non-closing reply requires the endpoint's existing CloseOnly
+    /// exchange. In every other case the original retirement reports the end.
+    pub async fn request(&self) -> bool {
+        let (crossed, wait) = oneshot::channel();
+        let _ = self
+            .outgoing
+            .send(LinkFrame::CloseObserved(self.link.clone(), crossed))
+            .await;
+        wait.await.is_ok()
+    }
+
+    /// Whether the Session admitted this Close's Detach to connection output.
+    /// The Session sets this before it can process a reply or publish an end.
+    pub fn dispatched(&self) -> bool {
+        self.link.close_dispatched()
+    }
+}
+
 impl<R> SessionHandle<R> {
+    /// Bind a Close signal to the observer installed on this link's builder.
+    pub fn link_close(&self, link: crate::link::LinkEndObserver) -> LinkClose {
+        LinkClose {
+            outgoing: self.outgoing.clone(),
+            link,
+        }
+    }
+
     /// Stop the local engine and join its task, without sending protocol cleanup.
     /// Returns a natural protocol end that won before the stop, or the task failure.
     /// An owner-requested stop returns `Ok`. Repeated calls after observation return `Ok`.
@@ -449,6 +484,7 @@ pub struct Session {
 pub(crate) struct RetiringLink {
     owner: crate::link::LinkRetirement,
     peer: Option<(crate::link::LinkEnd, LinkRelay<OutputAttachment>)>,
+    crossed: Option<oneshot::Sender<()>>,
 }
 
 impl RetiringLink {
@@ -906,6 +942,7 @@ impl endpoint::Session for Session {
                 RetiringLink {
                     owner: retirement,
                     peer: None,
+                    crossed: None,
                 },
             );
         }
@@ -1227,6 +1264,11 @@ impl endpoint::Session for Session {
                             output_handle.id,
                         )));
                     }
+                    let crossed = if detach.closed {
+                        None
+                    } else {
+                        retiring.crossed.take()
+                    };
                     if detach.closed {
                         self.finish_link(
                             output_handle.id,
@@ -1242,6 +1284,8 @@ impl endpoint::Session for Session {
                         .is_err()
                     {
                         self.finish_link(output_handle.id, LinkEnd::Abandoned);
+                    } else if let Some(crossed) = crossed {
+                        let _ = crossed.send(());
                     }
                     return Ok(None);
                 }
@@ -1539,6 +1583,44 @@ impl endpoint::Session for Session {
         let body = SessionFrameBody::Disposition(disposition);
         let frame = SessionFrame::new(self.outgoing_channel, body);
         Ok(frame)
+    }
+
+    fn on_observed_close(
+        &mut self,
+        link: &crate::link::LinkEndObserver,
+        crossed: tokio::sync::oneshot::Sender<()>,
+    ) -> Option<SessionFrame> {
+        if link.close_dispatched() {
+            return None;
+        }
+        let (&id, _) = self
+            .retiring_links
+            .iter()
+            .find(|(_, entry)| entry.owner.observer().same(link))?;
+        let attachment = self.link_by_input_handle.values().find_map(|relay| {
+            let output = match relay {
+                LinkRelay::Sender { output_handle, .. }
+                | LinkRelay::Receiver { output_handle, .. } => output_handle,
+            };
+            (output.id == id).then(|| output.clone())
+        })?;
+        if self.close_pending.contains(&attachment) {
+            return None;
+        }
+        let frame = self.on_outgoing_detach(
+            Detach {
+                handle: attachment.handle.into(),
+                closed: true,
+                error: None,
+            },
+            id,
+            true,
+        )?;
+        self.retiring_links
+            .get_mut(&id)
+            .expect("the original observed link")
+            .crossed = Some(crossed);
+        Some(frame)
     }
 
     /// The single outbound path for detach frames (see the trait doc).

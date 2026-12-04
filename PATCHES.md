@@ -1610,8 +1610,9 @@ The Session harness asserts matching flags, release of the original name,
 refused Attach forwarding, and custody through occupied input Handle
 refusal. Its sink keeps the old producer through retirement publication,
 so a receiver cannot mistake the early loss of its mailbox for a new
-failure. The pool run on Windows passed the 228 selected cases before this
-producer-ordering refinement.
+failure. The pool run on Linux passed 229 selected native cases with the ordered
+producer lifetime. The crossed-Close test covers Session exit after the
+intermediate Detach and before the original endpoint reallocates.
 
 ## Keep only checked Coordinator receipt provenance
 

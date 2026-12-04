@@ -1409,6 +1409,60 @@ mod detached_attachment_tests {
     }
 
     #[tokio::test]
+    async fn session_exit_retires_the_original_link_during_crossed_close_reallocation() {
+        let mut h = harness();
+        let proof = crate::link::LinkEndObserver::new(|_| {});
+        let original = h.allocate_with_end("crossed", Some(proof.clone()));
+        h.engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Attach(remote_attach("crossed")),
+            ))
+            .await
+            .unwrap();
+        h.handle(LinkFrame::Detach(
+            Detach {
+                handle: original.handle.clone().into(),
+                closed: true,
+                error: None,
+            },
+            original.id,
+        ))
+        .await;
+        assert!(
+            matches!(h.written.try_recv().unwrap().body, SessionFrameBody::Detach(frame) if frame.closed)
+        );
+        h.engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Detach(Detach {
+                    handle: 0u32.into(),
+                    closed: false,
+                    error: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            h._link_inboxes[0].try_recv().unwrap(),
+            LinkFrame::Attach(_)
+        ));
+        assert!(
+            matches!(h._link_inboxes[0].try_recv().unwrap(), LinkFrame::Detach(detach, id)
+            if !detach.closed && id == original.id)
+        );
+        assert!(proof.end().is_none());
+        // The old Handle is gone and the endpoint has yet to request the
+        // CloseOnly continuation. The Session still owns the original Link.
+        assert!(h.engine.session.link_name_by_output_handle.is_empty());
+        drop(h);
+        assert!(matches!(
+            proof.end(),
+            Some(crate::link::LinkEnd::Session(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn occupied_handle_keeps_both_original_links_for_session_retirement() {
         let mut h = harness();
         let first = crate::link::LinkEndObserver::new(|_| {});

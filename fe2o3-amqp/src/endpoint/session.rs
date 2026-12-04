@@ -180,12 +180,6 @@ pub(crate) trait Session {
         attachment: Option<AttachmentId>,
     ) -> Result<SessionFrame, Self::Error>;
 
-    fn on_observed_close(
-        &mut self,
-        link: &crate::link::LinkEndObserver,
-        progress: tokio::sync::watch::Sender<crate::session::CloseProgress>,
-    ) -> Option<SessionFrame>;
-
     /// Send a detach frame out and release the link's bookkeeping.
     ///
     /// Set `expects_echo` when the link sent the detach itself and is

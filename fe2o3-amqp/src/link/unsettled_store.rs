@@ -458,6 +458,26 @@ impl Store<UnsettledMessage> {
         write.failed = write.entries().map.take();
         write.entries().bytes = 0;
     }
+
+    /// An observed link may retain its mailbox producer until the Detach
+    /// reply obtains output room. Stop the original Sender waits meanwhile.
+    pub async fn observed_peer_detach(&self) -> LinkStateError {
+        let mut changed = self.subscribe();
+        loop {
+            if let Some(
+                error @ (LinkStateError::RemoteClosed
+                | LinkStateError::RemoteClosedWithError(_)
+                | LinkStateError::RemoteDetached
+                | LinkStateError::RemoteDetachedWithError(_)),
+            ) = self
+                .link_end()
+                .and_then(|_| self.entries.read().closed.clone())
+            {
+                return error;
+            }
+            let _ = changed.changed().await;
+        }
+    }
     pub fn withdraw(&self, tag: &DeliveryTag) -> Option<UnsettledMessage> {
         self.remove(tag)
     }

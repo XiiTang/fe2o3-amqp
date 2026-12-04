@@ -306,15 +306,21 @@ where
             let unsettled = self.unsettled.clone();
             let room = unsettled
                 .until_terminated(async {
-                    self.credit_or_detached(&mut detached).await?;
                     tokio::select! {
                         biased;
-                        frame = detached.as_mut() => { // cancel safe
-                            Err(self.interrupted(Stopped::Detached(frame)))
+                        error = unsettled.observed_peer_detach() => Err(error),
+                        room = async {
+                        self.credit_or_detached(&mut detached).await?;
+                        tokio::select! {
+                            biased;
+                            frame = detached.as_mut() => { // cancel safe
+                                Err(self.interrupted(Stopped::Detached(frame)))
+                            }
+                            room = writer.reserve(first_payload.len()) => { // cancel safe
+                                room.map_err(|_| stopped(&self.session_stop_reason))
+                            }
                         }
-                        room = writer.reserve(first_payload.len()) => { // cancel safe
-                            room.map_err(|_| stopped(&self.session_stop_reason))
-                        }
+                        } => room,
                     }
                 })
                 .await??;
@@ -394,11 +400,12 @@ where
                 .until_terminated(async {
                     tokio::select! {
                         biased;
-                        frame = detached.as_mut() => Err(Stopped::Detached(frame)), // cancel safe
-                        room = writer.reserve(payload_len) => room.map_err(|_| Stopped::Session), // cancel safe
+                        error = unsettled.observed_peer_detach() => Err(error),
+                        frame = detached.as_mut() => Ok(Err(Stopped::Detached(frame))), // cancel safe
+                        room = writer.reserve(payload_len) => Ok(room.map_err(|_| Stopped::Session)), // cancel safe
                     }
                 })
-                .await?;
+                .await??;
             let room = match room {
                 Ok(room) => room,
                 Err(cause) => {

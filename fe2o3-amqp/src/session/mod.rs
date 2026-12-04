@@ -18,7 +18,6 @@ use tokio::{
     sync::{
         mpsc::{self},
         oneshot::{self, error::TryRecvError},
-        watch,
     },
     task::JoinHandle,
 };
@@ -118,77 +117,7 @@ impl<R> Drop for SessionHandle<R> {
     }
 }
 
-/// A Close request for one original link on its original Session.
-#[derive(Clone, Debug)]
-pub struct LinkClose {
-    outgoing: transfer_queue::Sender,
-    link: crate::link::LinkEndObserver,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CloseProgress {
-    Pending,
-    Dispatched,
-    Crossed,
-}
-
-/// The original Session admitted the closing Detach to connection output.
-#[derive(Debug)]
-pub struct DispatchedClose(watch::Receiver<CloseProgress>);
-
-impl DispatchedClose {
-    /// Wait for the non-closing reply that requires the original endpoint's
-    /// CloseOnly continuation. A final link end closes this wait.
-    pub async fn crossed(mut self) -> bool {
-        self.0
-            .wait_for(|progress| *progress == CloseProgress::Crossed)
-            .await
-            .is_ok()
-    }
-}
-
-impl LinkClose {
-    /// Request a closing Detach from the original Session. Returns a dispatcher
-    /// receipt only when this exact request reached connection output.
-    pub async fn request(&self) -> Option<DispatchedClose> {
-        let (progress, mut wait) = watch::channel(CloseProgress::Pending);
-        self.outgoing
-            .send(LinkFrame::CloseObserved(self.link.clone(), progress))
-            .await
-            .ok()?;
-        wait.wait_for(|progress| *progress != CloseProgress::Pending)
-            .await
-            .ok()?;
-        Some(DispatchedClose(wait))
-    }
-
-    /// Whether the Session admitted this Close's Detach to connection output.
-    /// The Session sets this before it can process a reply or publish an end.
-    pub fn dispatched(&self) -> bool {
-        self.link.close_dispatched()
-    }
-
-    /// Whether the original Session received a final Detach that answered Close.
-    pub fn answered(&self) -> bool {
-        matches!(
-            self.link.end(),
-            Some(crate::link::LinkEnd::Detach {
-                remote_initiated: false,
-                ..
-            })
-        )
-    }
-}
-
 impl<R> SessionHandle<R> {
-    /// Bind a Close signal to the observer installed on this link's builder.
-    pub fn link_close(&self, link: crate::link::LinkEndObserver) -> LinkClose {
-        LinkClose {
-            outgoing: self.outgoing.clone(),
-            link,
-        }
-    }
-
     /// Stop the local engine and join its task, without sending protocol cleanup.
     /// Returns a natural protocol end that won before the stop, or the task failure.
     /// An owner-requested stop returns `Ok`. Repeated calls after observation return `Ok`.
@@ -520,7 +449,6 @@ pub struct Session {
 pub(crate) struct RetiringLink {
     owner: crate::link::LinkRetirement,
     peer: Option<(crate::link::LinkEnd, LinkRelay<OutputAttachment>)>,
-    close_progress: Option<watch::Sender<CloseProgress>>,
 }
 
 impl RetiringLink {
@@ -948,7 +876,12 @@ impl endpoint::Session for Session {
                 .retiring_links
                 .values()
                 .any(|earlier| earlier.owner.observer().same(link.observer()));
-            if !continuation && !link.observer().admit() {
+            let allowed = if continuation {
+                link.observer().submit(|| {})
+            } else {
+                link.observer().admit()
+            };
+            if !allowed {
                 return Err(AllocLinkError::SessionStopped(
                     self.session_stop_reason
                         .get()
@@ -978,7 +911,6 @@ impl endpoint::Session for Session {
                 RetiringLink {
                     owner: retirement,
                     peer: None,
-                    close_progress: None,
                 },
             );
         }
@@ -1284,13 +1216,12 @@ impl endpoint::Session for Session {
                     if remote_initiated {
                         // Keep the producer alive until the exact retirement
                         // is published, even if reply admission has to wait.
-                        retiring.peer = Some((
-                            LinkEnd::Detach {
-                                detach: detach.clone(),
-                                remote_initiated: true,
-                            },
-                            link,
-                        ));
+                        let end = LinkEnd::Detach {
+                            detach: detach.clone(),
+                            remote_initiated: true,
+                        };
+                        retiring.owner.select_peer(&end);
+                        retiring.peer = Some((end, link));
                         return Ok(Some((
                             Detach {
                                 handle: output_handle.clone().into(),
@@ -1300,19 +1231,13 @@ impl endpoint::Session for Session {
                             output_handle.id,
                         )));
                     }
-                    let crossed = if detach.closed {
-                        None
-                    } else {
-                        retiring.close_progress.take()
-                    };
                     if detach.closed {
-                        self.finish_link(
-                            output_handle.id,
-                            LinkEnd::Detach {
-                                detach: detach.clone(),
-                                remote_initiated: false,
-                            },
-                        );
+                        let end = LinkEnd::Detach {
+                            detach: detach.clone(),
+                            remote_initiated: false,
+                        };
+                        retiring.owner.observer().select(&end);
+                        self.finish_link(output_handle.id, end);
                     }
                     if link
                         .send(LinkFrame::Detach(detach, output_handle.id))
@@ -1320,8 +1245,6 @@ impl endpoint::Session for Session {
                         .is_err()
                     {
                         self.finish_link(output_handle.id, LinkEnd::Abandoned);
-                    } else if let Some(crossed) = crossed {
-                        crossed.send_replace(CloseProgress::Crossed);
                     }
                     return Ok(None);
                 }
@@ -1619,44 +1542,6 @@ impl endpoint::Session for Session {
         let body = SessionFrameBody::Disposition(disposition);
         let frame = SessionFrame::new(self.outgoing_channel, body);
         Ok(frame)
-    }
-
-    fn on_observed_close(
-        &mut self,
-        link: &crate::link::LinkEndObserver,
-        progress: watch::Sender<CloseProgress>,
-    ) -> Option<SessionFrame> {
-        if link.close_dispatched() {
-            return None;
-        }
-        let (&id, _) = self
-            .retiring_links
-            .iter()
-            .find(|(_, entry)| entry.owner.observer().same(link))?;
-        let attachment = self.link_by_input_handle.values().find_map(|relay| {
-            let output = match relay {
-                LinkRelay::Sender { output_handle, .. }
-                | LinkRelay::Receiver { output_handle, .. } => output_handle,
-            };
-            (output.id == id).then(|| output.clone())
-        })?;
-        if self.close_pending.contains(&attachment) {
-            return None;
-        }
-        let frame = self.on_outgoing_detach(
-            Detach {
-                handle: attachment.handle.into(),
-                closed: true,
-                error: None,
-            },
-            id,
-            true,
-        )?;
-        self.retiring_links
-            .get_mut(&id)
-            .expect("the original observed link")
-            .close_progress = Some(progress);
-        Some(frame)
     }
 
     /// The single outbound path for detach frames (see the trait doc).

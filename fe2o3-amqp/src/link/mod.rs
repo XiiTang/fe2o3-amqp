@@ -272,10 +272,12 @@ pub struct LinkEndObserver(Arc<LinkEndObservation>);
 
 struct LinkEndObservation {
     end: OnceLock<LinkEnd>,
-    close_dispatched: std::sync::atomic::AtomicBool,
     report: Arc<dyn Fn(&LinkEnd) + Send + Sync>,
+    select: Box<dyn Fn(&LinkEnd) + Send + Sync>,
     admit: Box<dyn Fn() -> bool + Send + Sync>,
+    submit: Box<SubmitLinkControl>,
 }
+type SubmitLinkControl = dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync;
 
 impl std::fmt::Debug for LinkEndObserver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -296,11 +298,31 @@ impl LinkEndObserver {
         admit: impl Fn() -> bool + Send + Sync + 'static,
         report: impl Fn(&LinkEnd) + Send + Sync + 'static,
     ) -> Self {
+        Self::with_checkpoints(
+            admit,
+            |commit| {
+                commit();
+                true
+            },
+            |_| {},
+            report,
+        )
+    }
+
+    /// Observe the selected peer Detach before reply backpressure or Store wake.
+    /// Selection alone does not prove that the original attachment was retired.
+    pub fn with_checkpoints(
+        admit: impl Fn() -> bool + Send + Sync + 'static,
+        submit: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
+        select: impl Fn(&LinkEnd) + Send + Sync + 'static,
+        report: impl Fn(&LinkEnd) + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(LinkEndObservation {
             end: OnceLock::new(),
-            close_dispatched: std::sync::atomic::AtomicBool::new(false),
             report: Arc::new(report),
+            select: Box::new(select),
             admit: Box::new(admit),
+            submit: Box::new(submit),
         }))
     }
 
@@ -308,21 +330,17 @@ impl LinkEndObserver {
         (self.0.admit)()
     }
 
+    pub(crate) fn submit(&self, mut commit: impl FnMut()) -> bool {
+        self.end().is_none() && (self.0.submit)(&mut commit)
+    }
+
+    pub(crate) fn select(&self, end: &LinkEnd) {
+        (self.0.select)(end);
+    }
+
     /// The reason selected by the Session before it invokes the reporter.
     pub fn end(&self) -> Option<&LinkEnd> {
         self.0.end.get()
-    }
-
-    pub(crate) fn mark_close_dispatched(&self) {
-        self.0
-            .close_dispatched
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(crate) fn close_dispatched(&self) -> bool {
-        self.0
-            .close_dispatched
-            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -350,20 +368,30 @@ impl LinkRetirement {
         }
     }
 
+    fn sender_error(end: &LinkEnd) -> LinkStateError {
+        match end {
+            LinkEnd::Detach { detach, .. } if detach.closed => remote_close_error(detach),
+            LinkEnd::Detach { detach, .. } => match &detach.error {
+                Some(error) => LinkStateError::RemoteDetachedWithError(error.clone()),
+                None => LinkStateError::RemoteDetached,
+            },
+            LinkEnd::Session(reason) => LinkStateError::SessionStopped(reason.clone()),
+            LinkEnd::Abandoned => LinkStateError::IllegalState,
+        }
+    }
+
+    pub(crate) fn select_peer(&self, end: &LinkEnd) {
+        self.observer().select(end);
+        if let Self::Sender(store) = self {
+            store.close(Self::sender_error(end));
+        }
+    }
+
     pub(crate) fn finish(self, end: LinkEnd) {
         let observer = self.observer().clone();
         match &self {
             Self::Sender(store) => {
-                let error = match &end {
-                    LinkEnd::Detach { detach, .. } if detach.closed => remote_close_error(detach),
-                    LinkEnd::Detach { detach, .. } => match &detach.error {
-                        Some(error) => LinkStateError::RemoteDetachedWithError(error.clone()),
-                        None => LinkStateError::RemoteDetached,
-                    },
-                    LinkEnd::Session(reason) => LinkStateError::SessionStopped(reason.clone()),
-                    LinkEnd::Abandoned => LinkStateError::IllegalState,
-                };
-                store.retire(error, || observer.retire(end));
+                store.retire(Self::sender_error(&end), || observer.retire(end));
             }
             Self::Receiver(store) => {
                 store.release_population();
@@ -544,7 +572,7 @@ where
             LinkState::Unattached
             | LinkState::Detached // May attempt to resume
             | LinkState::DetachSent => {
-                writer.send(frame).await // cancel safe
+                writer.send_link_control(frame, self.unsettled.link_end()).await // cancel safe
                     .map_err(|_| match self.session_stop_reason.get() {
                         Some(reason) => SendAttachErrorKind::SessionStopped(reason.clone()),
                         None => SendAttachErrorKind::IllegalState, // defensive: no stop reason recorded; failure is link-local
@@ -559,7 +587,7 @@ where
                 }
             }
             LinkState::AttachReceived => {
-                writer.send(frame).await // cancel safe
+                writer.send_link_control(frame, self.unsettled.link_end()).await // cancel safe
                     .map_err(|_| match self.session_stop_reason.get() {
                         Some(reason) => SendAttachErrorKind::SessionStopped(reason.clone()),
                         None => SendAttachErrorKind::IllegalState, // defensive: no stop reason recorded; failure is link-local
@@ -649,7 +677,10 @@ where
 
                 // An error here means the session is already closed, so we can't send a detach
                 writer
-                    .send(LinkFrame::Detach(detach, handle.id))
+                    .send_link_control(
+                        LinkFrame::Detach(detach, handle.id),
+                        self.unsettled.link_end(),
+                    )
                     .await // cancel safe
                     .map_err(|_| match self.session_stop_reason.get() {
                         Some(reason) => DetachError::SessionStopped(reason.clone()),

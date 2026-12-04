@@ -480,7 +480,7 @@ impl Receiver {
                         LinkStateError::IllegalState.into(),
                     ))
                 }
-                LinkFrame::Flow(..) | LinkFrame::Disposition(..) | LinkFrame::CloseObserved(..) => {
+                LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                     unreachable!("handled by LinkRelay")
                 }
                 #[cfg(feature = "transaction")]
@@ -578,7 +578,7 @@ impl Receiver {
                     }
                 }
                 LinkFrame::Attach(_) => return Err(LinkStateError::IllegalState.into()),
-                LinkFrame::Flow(..) | LinkFrame::Disposition(..) | LinkFrame::CloseObserved(..) => {
+                LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                     unreachable!("handled by LinkRelay")
                 }
                 #[cfg(feature = "transaction")]
@@ -1712,7 +1712,7 @@ where
                 Err(error.into())
             }
             LinkFrame::Attach(_) => Err(RecvError::from(LinkStateError::IllegalState).into()),
-            LinkFrame::Flow(..) | LinkFrame::Disposition(..) | LinkFrame::CloseObserved(..) => {
+            LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                 unreachable!("handled by LinkRelay")
             }
             #[cfg(feature = "transaction")]

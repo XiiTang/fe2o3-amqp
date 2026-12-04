@@ -449,14 +449,6 @@ where
             .on_outgoing_disposition(disposition, attachment)
     }
 
-    fn on_observed_close(
-        &mut self,
-        link: &crate::link::LinkEndObserver,
-        progress: tokio::sync::watch::Sender<crate::session::CloseProgress>,
-    ) -> Option<SessionFrame> {
-        self.session.on_observed_close(link, progress)
-    }
-
     fn on_outgoing_detach(
         &mut self,
         detach: Detach,

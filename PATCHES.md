@@ -1594,7 +1594,13 @@ returning the population permit. The retired Receiver route also returns
 its permit while retaining the Store for stopped input. Both make the
 slot available before invoking the retirement reporter, so a Program
 that immediately attaches after observing the end can reuse it at the cap.
-The report still precedes the Sender settlement wakes. Upstream releases
+For peer-initiated Detach the Session closes the Sender Store and wakes its
+existing pending deliveries and credit or queue-room wait before awaiting
+the reply slot. It retains the exact selected cause independently of proof
+that the population permit and name have been returned. Upstream and the
+previous native relay close the Store when processing the peer's closing
+Detach. They give no independent retirement proof while the reply is
+blocked and support suspension on a non-closing Detach. Upstream releases
 its handle through Session Detach handling and has no Boundless Store
 population permit. The stopped-input receiver uses the
 exact retired link as proof of finite input when the Session survives.
@@ -1610,6 +1616,26 @@ so a receiver cannot mistake the early loss of its mailbox for a new
 failure. The pool run on Linux passed 229 selected native cases with the ordered
 producer lifetime. The crossed-Close test covers Session exit after the
 intermediate Detach and before the original endpoint reallocates.
+
+## Keep checked Attach and Close with the native endpoint
+
+Upstream Sender and Receiver Close exclusively own the endpoint that sends
+Detach and collects its reply. Controller Close owns the inner Sender. The
+Boundless integration uses the existing exact in-place exchange and retained
+Controller native lock. The separate Session-ingress Close command and
+crossed-reply mailbox are removed. Work already holding the endpoint keeps
+its turn. For opted-in links, Attach and Detach check the original scope
+when their queue slot is available, and a CloseOnly allocation checks it
+without binding a new retirement observer. Upstream sends these control
+frames directly once queue room is available. The check prevents a claimed
+parent end from losing to a constructor or closer that waited for room.
+Ordinary Transfer, Flow and Disposition keep their original queue paths.
+
+The Session regression `detached_inbox_stays_owned_until_the_reply_admits`
+checks that a Sender wait finishes while the native retirement proof is
+still pending. The queue regression
+`link_control_checks_scope_when_it_gets_queue_room` holds the only slot,
+withdraws the scope, and checks that no second Detach reaches the Session.
 
 ## Keep only checked Coordinator receipt provenance
 
@@ -1630,27 +1656,3 @@ handling specific to an interrupted Resume. The upstream protocol's ordinary
 Resume APIs and exact crossed closing exchange still have their original
 callers and regressions. Initial Attach refusal and bounded closing remain
 covered separately.
-
-## Route an observed link's Close through its original Session
-
-Upstream Sender and Receiver Close borrow or consume the endpoint, put a
-Detach on its Session queue and await its mailbox. The Controller follows the
-Sender path. A lost mailbox reports a stopped Session without showing whether
-the Session actually admitted that Close. An already retired, reused handle
-also cannot be addressed by looking up a link name.
-
-A bound Close signal enters the original Session's ordinary link output queue.
-The Session resolves the exact retirement observer, sends the closing Detach
-only for that still-current attachment and marks dispatch after connection
-output accepts it. For a receiving link this receipt lets the original
-actor account for input while it awaits Detach. A request that loses before
-dispatch cannot start that Close parser or select its error. The original
-retirement report supplies the result even when the caller's wait ends.
-A non-closing reply on the same receipt transfers control to the existing
-CloseOnly handshake through the original endpoint. Native users of the
-upstream endpoint operations retain their existing behavior.
-
-The Session harness checks both orders of a peer Detach and a Close request.
-It checks the exact dispatch fact, the selected end and the wire frame count.
-A non-closing answer wakes the original continuation with its actual Detach
-in the mailbox and the retirement duty intact.

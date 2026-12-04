@@ -138,6 +138,27 @@ impl From<mpsc::Sender<LinkFrame>> for Sender {
     }
 }
 impl Sender {
+    /// Attach and Detach spend their reserved queue slot inside the original
+    /// Link scope's synchronous submit check.
+    pub(crate) async fn send_link_control(
+        &self,
+        frame: LinkFrame,
+        observer: Option<&crate::link::LinkEndObserver>,
+    ) -> Result<(), Refused> {
+        let Some(observer) = observer else {
+            return self.send(frame).await.map_err(|_| Refused);
+        };
+        let slot = self.tx.reserve().await.map_err(|_| Refused)?;
+        let mut output = Some((slot, frame));
+        if observer.submit(|| {
+            let (slot, frame) = output.take().expect("one link control submission");
+            slot.send(frame);
+        }) {
+            Ok(())
+        } else {
+            Err(Refused)
+        }
+    }
     pub(crate) fn routes(&self) -> Routes {
         self.routes.clone()
     }
@@ -226,6 +247,54 @@ mod tests {
     /// A transfer for queue tests, which no session sees.
     fn transfer(id: u32) -> LinkFrame {
         transfer_of(AttachmentId::allocate(), id)
+    }
+    #[tokio::test]
+    async fn link_control_checks_scope_when_it_gets_queue_room() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (tx, mut rx) = mpsc::channel(1);
+        let writer = Sender {
+            tx,
+            bytes: Arc::new(Semaphore::new(0)),
+            routes: Routes::new(Routes::DEFAULT),
+        };
+        let refused = Arc::new(AtomicBool::new(false));
+        let observer = crate::link::LinkEndObserver::with_checkpoints(
+            || true,
+            {
+                let refused = refused.clone();
+                move |commit| {
+                    if refused.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    commit();
+                    true
+                }
+            },
+            |_| {},
+            |_| {},
+        );
+        let attachment = AttachmentId::allocate();
+        let detach = || {
+            LinkFrame::Detach(
+                Detach {
+                    handle: 0u32.into(),
+                    closed: true,
+                    error: None,
+                },
+                attachment,
+            )
+        };
+        writer.send(detach()).await.unwrap();
+        let pending = writer.send_link_control(detach(), Some(&observer));
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        refused.store(true, Ordering::Release);
+        assert!(matches!(rx.recv().await, Some(LinkFrame::Detach(..))));
+        assert!(pending.await.is_err());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
     #[tokio::test]
     async fn zero_peer_window_keeps_a_bounded_backlog_without_blocking_controls() {

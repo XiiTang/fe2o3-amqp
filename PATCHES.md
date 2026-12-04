@@ -1606,8 +1606,12 @@ Boundless uses these paths in the AMQP 1.0 Attach, Send, receive and
 Coordinator owners.
 
 The Store regression checks publication before the permit returns.
-Boundless's closing-path regressions exercise matching flags, exact name
-and Store release, and reconnect while the original Reply is full.
+The Session harness asserts matching flags, release of the original name,
+refused Attach forwarding, and custody through occupied input Handle
+refusal. Its sink keeps the old producer through retirement publication,
+so a receiver cannot mistake the early loss of its mailbox for a new
+failure. The pool run on Windows passed the 228 selected cases before this
+producer-ordering refinement.
 
 ## Keep only checked Coordinator receipt provenance
 

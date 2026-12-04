@@ -499,7 +499,7 @@ impl Receiver {
         }
     }
 
-    /// Consume only input queued by the original, already-stopped native session.
+    /// Consume only input queued to this retired link or before its Session stopped.
     pub async fn recv_collecting_stopped<T, O>(
         &mut self,
         observer: &mut O,
@@ -514,6 +514,9 @@ impl Receiver {
             .unsettled
             .link_end()
             .and_then(super::LinkEndObserver::end);
+        if retirement.is_some() {
+            self.inner.incoming.close();
+        }
         let reason = match retirement {
             Some(super::LinkEnd::Detach { .. }) => SessionStopReason::Ended,
             Some(super::LinkEnd::Session(reason)) => reason.clone(),

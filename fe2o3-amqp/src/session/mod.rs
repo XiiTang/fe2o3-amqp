@@ -439,11 +439,26 @@ pub struct Session {
     // Attachments whose own detach/close has been sent and is still awaiting
     // the peer's answer
     pub(crate) close_pending: HashSet<OutputAttachment>,
-    pub(crate) retiring_links:
-        HashMap<AttachmentId, (crate::link::LinkRetirement, Option<crate::link::LinkEnd>)>,
+    pub(crate) retiring_links: HashMap<AttachmentId, RetiringLink>,
     // The role in a route key belongs to the peer.
     pub(crate) delivery_tag_by_id: HashMap<(Role, DeliveryNumber), DeliveryRoute>,
     pub(crate) delivery_routes: transfer_queue::Routes,
+}
+
+#[derive(Debug)]
+pub(crate) struct RetiringLink {
+    owner: crate::link::LinkRetirement,
+    peer: Option<(crate::link::LinkEnd, LinkRelay<OutputAttachment>)>,
+}
+
+impl RetiringLink {
+    fn finish(self, fallback: crate::link::LinkEnd) {
+        let (end, relay) = self
+            .peer
+            .map_or((fallback, None), |(end, relay)| (end, Some(relay)));
+        self.owner.finish(end);
+        drop(relay);
+    }
 }
 
 #[derive(Debug)]
@@ -768,15 +783,8 @@ impl endpoint::Session for Session {
     }
 
     fn retire_links(&mut self, reason: SessionStopReason) {
-        self.link_by_input_handle
-            .retain(|_, relay| relay.retirement().is_none());
-        self.link_by_name.retain(|_, relay| {
-            relay
-                .as_ref()
-                .is_none_or(|relay| relay.retirement().is_none())
-        });
-        for (_, (link, selected)) in self.retiring_links.drain() {
-            link.finish(selected.unwrap_or_else(|| crate::link::LinkEnd::Session(reason.clone())));
+        for (_, link) in self.retiring_links.drain() {
+            link.finish(crate::link::LinkEnd::Session(reason.clone()));
         }
     }
 
@@ -867,7 +875,7 @@ impl endpoint::Session for Session {
             let continuation = self
                 .retiring_links
                 .values()
-                .any(|(earlier, _)| earlier.observer().same(link.observer()));
+                .any(|earlier| earlier.owner.observer().same(link.observer()));
             if !continuation && !link.observer().admit() {
                 return Err(AllocLinkError::SessionStopped(
                     self.session_stop_reason
@@ -892,9 +900,14 @@ impl endpoint::Session for Session {
         if let Some(retirement) = retirement {
             // CloseOnly retains the original observer across wire handle allocation.
             self.retiring_links
-                .retain(|_, (existing, _)| !existing.observer().same(retirement.observer()));
-            self.retiring_links
-                .insert(attachment.id, (retirement, None));
+                .retain(|_, existing| !existing.owner.observer().same(retirement.observer()));
+            self.retiring_links.insert(
+                attachment.id,
+                RetiringLink {
+                    owner: retirement,
+                    peer: None,
+                },
+            );
         }
         let value = link_relay.map(|val| val.with_output_handle(attachment.clone()));
         self.link_by_name.insert(link_name, value);
@@ -1193,13 +1206,18 @@ impl endpoint::Session for Session {
                     self.deallocate_link(&output_handle);
                 }
 
-                if let Some((_, selected)) = self.retiring_links.get_mut(&output_handle.id) {
+                if let Some(retiring) = self.retiring_links.get_mut(&output_handle.id) {
                     use crate::link::LinkEnd;
                     if remote_initiated {
-                        *selected = Some(LinkEnd::Detach {
-                            detach: detach.clone(),
-                            remote_initiated: true,
-                        });
+                        // Keep the producer alive until the exact retirement
+                        // is published, even if reply admission has to wait.
+                        retiring.peer = Some((
+                            LinkEnd::Detach {
+                                detach: detach.clone(),
+                                remote_initiated: true,
+                            },
+                            link,
+                        ));
                         return Ok(Some((
                             Detach {
                                 handle: output_handle.clone().into(),
@@ -1618,8 +1636,8 @@ impl Drop for Session {
 
 impl Session {
     fn finish_link(&mut self, attachment: AttachmentId, reason: crate::link::LinkEnd) {
-        if let Some((link, selected)) = self.retiring_links.remove(&attachment) {
-            link.finish(selected.unwrap_or(reason));
+        if let Some(link) = self.retiring_links.remove(&attachment) {
+            link.finish(reason);
         }
     }
 }

@@ -1364,6 +1364,51 @@ mod detached_attachment_tests {
     }
 
     #[tokio::test]
+    async fn detached_inbox_stays_owned_until_the_reply_admits() {
+        use crate::endpoint::Session as _;
+        let mut h = harness();
+        let observer = crate::link::LinkEndObserver::new(|_| {});
+        h.allocate_with_end("original", Some(observer.clone()));
+        h.engine
+            .on_incoming(SessionFrame::new(
+                0u16,
+                SessionFrameBody::Attach(remote_attach("original")),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            h._link_inboxes[0].try_recv().unwrap(),
+            LinkFrame::Attach(_)
+        ));
+        let detach = Detach {
+            handle: 0u32.into(),
+            closed: false,
+            error: None,
+        };
+        let (_, attachment) = h
+            .engine
+            .session
+            .on_incoming_detach(detach)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(observer.end().is_none());
+        assert!(matches!(
+            h._link_inboxes[0].try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        h.engine.session.finish_detach_reply(attachment);
+        assert!(matches!(
+            observer.end(),
+            Some(crate::link::LinkEnd::Detach { .. })
+        ));
+        assert!(matches!(
+            h._link_inboxes[0].try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
     async fn occupied_handle_keeps_both_original_links_for_session_retirement() {
         let mut h = harness();
         let first = crate::link::LinkEndObserver::new(|_| {});

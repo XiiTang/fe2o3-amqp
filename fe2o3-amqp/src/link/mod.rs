@@ -272,12 +272,13 @@ pub struct LinkEndObserver(Arc<LinkEndObservation>);
 
 struct LinkEndObservation {
     end: OnceLock<LinkEnd>,
+    selected: std::sync::atomic::AtomicBool,
     report: Arc<dyn Fn(&LinkEnd) + Send + Sync>,
     select: Box<dyn Fn(&LinkEnd) + Send + Sync>,
     admit: Box<dyn Fn() -> bool + Send + Sync>,
     submit: Box<SubmitLinkControl>,
 }
-type SubmitLinkControl = dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync;
+type SubmitLinkControl = dyn Fn(bool, &mut dyn FnMut()) -> bool + Send + Sync;
 
 impl std::fmt::Debug for LinkEndObserver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -300,7 +301,7 @@ impl LinkEndObserver {
     ) -> Self {
         Self::with_checkpoints(
             admit,
-            |commit| {
+            |_, commit| {
                 commit();
                 true
             },
@@ -313,12 +314,13 @@ impl LinkEndObserver {
     /// Selection alone does not prove that the original attachment was retired.
     pub fn with_checkpoints(
         admit: impl Fn() -> bool + Send + Sync + 'static,
-        submit: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
+        submit: impl Fn(bool, &mut dyn FnMut()) -> bool + Send + Sync + 'static,
         select: impl Fn(&LinkEnd) + Send + Sync + 'static,
         report: impl Fn(&LinkEnd) + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(LinkEndObservation {
             end: OnceLock::new(),
+            selected: Default::default(),
             report: Arc::new(report),
             select: Box::new(select),
             admit: Box::new(admit),
@@ -330,11 +332,17 @@ impl LinkEndObserver {
         (self.0.admit)()
     }
 
-    pub(crate) fn submit(&self, mut commit: impl FnMut()) -> bool {
-        self.end().is_none() && (self.0.submit)(&mut commit)
+    pub(crate) fn submit(&self, detach: bool, mut commit: impl FnMut()) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.0.selected.load(Ordering::Acquire)
+            && self.end().is_none()
+            && (self.0.submit)(detach, &mut commit)
     }
 
     pub(crate) fn select(&self, end: &LinkEnd) {
+        self.0
+            .selected
+            .store(true, std::sync::atomic::Ordering::Release);
         (self.0.select)(end);
     }
 

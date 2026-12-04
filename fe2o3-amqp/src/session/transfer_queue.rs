@@ -149,8 +149,9 @@ impl Sender {
             return self.send(frame).await.map_err(|_| Refused);
         };
         let slot = self.tx.reserve().await.map_err(|_| Refused)?;
+        let detach = matches!(frame, LinkFrame::Detach(..));
         let mut output = Some((slot, frame));
-        if observer.submit(|| {
+        if observer.submit(detach, || {
             let (slot, frame) = output.take().expect("one link control submission");
             slot.send(frame);
         }) {
@@ -158,6 +159,23 @@ impl Sender {
         } else {
             Err(Refused)
         }
+    }
+    pub(crate) fn try_send_detach(
+        &self,
+        frame: LinkFrame,
+        observer: Option<&crate::link::LinkEndObserver>,
+    ) -> bool {
+        let Some(observer) = observer else {
+            return self.try_send(frame).is_ok();
+        };
+        let Ok(slot) = self.tx.try_reserve() else {
+            return false;
+        };
+        let mut output = Some((slot, frame));
+        observer.submit(true, || {
+            let (slot, frame) = output.take().expect("one drop Detach submission");
+            slot.send(frame);
+        })
     }
     pub(crate) fn routes(&self) -> Routes {
         self.routes.clone()
@@ -262,7 +280,8 @@ mod tests {
             || true,
             {
                 let refused = refused.clone();
-                move |commit| {
+                move |detach, commit| {
+                    assert!(detach);
                     if refused.load(Ordering::Acquire) {
                         return false;
                     }

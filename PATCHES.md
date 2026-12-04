@@ -104,8 +104,9 @@ settlement repair. Evaluate its full receive-side contract before importing it.
 
 ## Receive/resume semantics and error scope (2026-10-03)
 
-Semantically adapt upstream #400 (28c9d180fd08fced6a929cde2ee214013f369d63)
-and #403 (682af8e2a5b9a8dddf5c0441e226cb7701c47fd2) onto this fork. Keep
+Adapt the upstream Transfer receive and partial-delivery fixes
+(28c9d180fd08fced6a929cde2ee214013f369d63 and
+682af8e2a5b9a8dddf5c0441e226cb7701c47fd2) onto this fork. Keep
 strict encoded-section admission, the flat partial buffer and shared ReceiveBudget,
 local/remote settlement separation, and explicit endpoint ownership/recovery.
 The earlier #400 deferral above is superseded by this separately reviewed port.
@@ -1629,6 +1630,11 @@ when their queue slot is available, and a CloseOnly allocation checks it
 without binding a new retirement observer. Upstream sends these control
 frames directly once queue room is available. The check prevents a claimed
 parent end from losing to a constructor or closer that waited for room.
+Drop's nonblocking Detach goes through the same check. Its refusal leaves
+resource surrender with the original Session, and a temporary CloseOnly
+Attach does not mark the closing Detach as submitted. Record a checked
+solicited Detach before waking its mailbox so the original observer can
+still collect that answer at cutoff.
 Ordinary Transfer, Flow and Disposition keep their original queue paths.
 
 The Session regression `detached_inbox_stays_owned_until_the_reply_admits`

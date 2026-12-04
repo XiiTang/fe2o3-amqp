@@ -877,7 +877,7 @@ impl endpoint::Session for Session {
                 .values()
                 .any(|earlier| earlier.owner.observer().same(link.observer()));
             let allowed = if continuation {
-                link.observer().submit(|| {})
+                link.observer().submit(false, || {})
             } else {
                 link.observer().admit()
             };

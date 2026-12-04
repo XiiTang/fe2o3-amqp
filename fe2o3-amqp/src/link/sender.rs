@@ -665,28 +665,15 @@ where
                     closed: true,
                     error: None,
                 };
-                match self
-                    .outgoing
-                    .try_send(LinkFrame::Detach(detach, attachment.id))
-                {
-                    Ok(()) => detach_sent = true,
-                    Err(_error) => {
-                        #[cfg(any(feature = "log", feature = "tracing"))]
-                        {
-                            let reason = match &_error {
-                                tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                                    "control channel is full"
-                                }
-                                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                                    "control channel is closed"
-                                }
-                            };
-                            #[cfg(feature = "tracing")]
-                            tracing::warn!(reason, "Failed to enqueue Detach frame on sender drop");
-                            #[cfg(feature = "log")]
-                            log::warn!("Failed to enqueue Detach frame on sender drop: {reason}");
-                        }
-                    }
+                detach_sent = self.outgoing.try_send_detach(
+                    LinkFrame::Detach(detach, attachment.id),
+                    self.link.unsettled().link_end(),
+                );
+                if !detach_sent {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!("Failed to enqueue Detach frame on sender drop");
+                    #[cfg(feature = "log")]
+                    log::warn!("Failed to enqueue Detach frame on sender drop");
                 }
             }
         }

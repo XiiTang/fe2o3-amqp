@@ -476,6 +476,7 @@ where
     ) -> Result<Running, SessionInnerError> {
         match self.session.local_state() {
             SessionState::Mapped => {}
+            _ if matches!(frame, LinkFrame::CloseObserved(..)) => return Ok(Running::Continue),
             _ => return Err(SessionInnerError::IllegalState), // End session with illegal state
         }
 
@@ -1182,7 +1183,7 @@ mod detached_attachment_tests {
         Payload,
     };
     use fe2o3_amqp_types::performatives::{Detach, Flow, Transfer};
-    use tokio::sync::Semaphore;
+    use tokio::sync::{oneshot, Semaphore};
 
     #[derive(Clone, Copy, Debug)]
     enum Stale {

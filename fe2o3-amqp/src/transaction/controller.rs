@@ -602,6 +602,7 @@ impl SenderInner<ControlLink> {
                         });
                     }
                     Some(link::LinkFrame::Flow(..)) => {},
+                    Some(link::LinkFrame::CloseObserved(..)) => unreachable!("Session input only"),
                     Some(link::LinkFrame::Attach(_)|link::LinkFrame::Disposition(..)) =>
                         return Err(ControllerSendError::NonTerminalDeliveryState),
                     Some(link::LinkFrame::Transfer { .. }|link::LinkFrame::Acquisition(_)) =>

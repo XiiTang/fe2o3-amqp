@@ -142,6 +142,17 @@ impl LinkClose {
     pub fn dispatched(&self) -> bool {
         self.link.close_dispatched()
     }
+
+    /// Whether the original Session received a final Detach that answered Close.
+    pub fn answered(&self) -> bool {
+        matches!(
+            self.link.end(),
+            Some(crate::link::LinkEnd::Detach {
+                remote_initiated: false,
+                ..
+            })
+        )
+    }
 }
 
 impl<R> SessionHandle<R> {

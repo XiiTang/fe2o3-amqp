@@ -126,6 +126,7 @@ pub struct Builder<Role, T, NameState, SS, TS> {
     /// Reports the library's refusal of the peer's Attach answer before the
     /// link's own closing Detach or Session End
     pub(crate) attach_refused: Option<AttachRefusalReporter>,
+    link_end: Option<super::LinkEndObserver>,
 
     // Type state markers
     role: PhantomData<Role>,
@@ -161,6 +162,7 @@ impl<Role, T> Default for Builder<Role, T, WithoutName, WithoutSource, WithoutTa
             verify_incoming_source: true,
             verify_incoming_target: true,
             attach_refused: None,
+            link_end: None,
         }
     }
 }
@@ -196,6 +198,12 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
     /// block or call native code.
     pub fn attach_refusal_reporter(mut self, report: super::AttachRefusalReport) -> Self {
         self.attach_refused = Some(crate::session::Reporter(report));
+        self
+    }
+
+    /// Report final native retirement even while the endpoint has an outstanding operation.
+    pub fn link_end_observer(mut self, observer: super::LinkEndObserver) -> Self {
+        self.link_end = Some(observer);
         self
     }
 
@@ -248,6 +256,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
             attach_refused: self.attach_refused,
+            link_end: self.link_end,
         }
     }
 
@@ -278,6 +287,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
             attach_refused: self.attach_refused,
+            link_end: self.link_end,
         }
     }
 
@@ -308,6 +318,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
             attach_refused: self.attach_refused,
+            link_end: self.link_end,
         }
     }
 
@@ -350,6 +361,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
             attach_refused: self.attach_refused,
+            link_end: self.link_end,
         }
     }
 
@@ -383,6 +395,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
             verify_incoming_source: self.verify_incoming_source,
             verify_incoming_target: self.verify_incoming_target,
             attach_refused: self.attach_refused,
+            link_end: self.link_end,
         }
     }
 
@@ -417,6 +430,7 @@ impl<Role, T, NameState, SS, TS> Builder<Role, T, NameState, SS, TS> {
                 verify_incoming_source: self.verify_incoming_source,
                 verify_incoming_target: self.verify_incoming_target,
             attach_refused: self.attach_refused,
+            link_end: self.link_end,
             }
         }
     }
@@ -620,6 +634,9 @@ where
                 .map_err(|()| SenderAttachError::IllegalState)?,
         )?);
 
+        if let Some(observer) = &self.link_end {
+            unsettled.observe_link_end(observer.clone());
+        }
         let link_relay = LinkRelay::new_sender(incoming_tx, producer, unsettled.clone());
         let output_handle = session::allocate_link(
             &session.control,
@@ -747,6 +764,9 @@ where
                 .map_err(|()| ReceiverAttachError::IllegalState)?,
         )?);
         let auto_accept = self.auto_accept;
+        if let Some(observer) = &self.link_end {
+            unsettled.observe_link_end(observer.clone());
+        }
 
         let link_relay = LinkRelay::new_receiver(
             incoming_tx,

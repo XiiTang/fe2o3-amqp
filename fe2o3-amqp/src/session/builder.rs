@@ -190,6 +190,7 @@ impl Builder {
             link_by_name: HashMap::new(),
             link_by_input_handle: HashMap::new(),
             close_pending: HashSet::new(),
+            retiring_links: HashMap::new(),
             delivery_tag_by_id: HashMap::new(),
             delivery_routes: routes,
         }

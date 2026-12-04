@@ -2897,11 +2897,18 @@ mod tests {
             }
         });
         answer.unwrap();
-        let message = inner.link.unsettled.withdraw(&final_tag).expect("the resumed delivery is unsettled");
+        let message = inner
+            .link
+            .unsettled
+            .withdraw(&final_tag)
+            .expect("the resumed delivery is unsettled");
         message
             .settle_with_state(Some(fe2o3_amqp_types::messaging::Accepted {}.into()))
             .unwrap();
-        assert!(matches!(outcome.await.unwrap(), Ok(Some(DeliveryState::Accepted(_)))));
+        assert!(matches!(
+            outcome.await.unwrap(),
+            Ok(Some(DeliveryState::Accepted(_)))
+        ));
     }
 
     /// A drain that takes the credit while the first frame waits for queue room leaves the send

@@ -77,7 +77,8 @@ pub(crate) struct Store<T> {
     revision: watch::Sender<u64>,
     size: fn(&T) -> Option<usize>,
     fail: fn(T, LinkStateError),
-    _population: Option<tokio::sync::OwnedSemaphorePermit>,
+    population: parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    link_end: std::sync::OnceLock<super::LinkEndObserver>,
     #[cfg(test)]
     before_receiver_write: BeforeReceiverWrite,
     #[cfg(any(test, feature = "test-util"))]
@@ -102,6 +103,37 @@ impl std::fmt::Debug for BeforeReceiverWrite {
     }
 }
 impl<T> Store<T> {
+    pub(crate) fn observe_link_end(&self, observer: super::LinkEndObserver) {
+        assert!(
+            self.link_end.set(observer).is_ok(),
+            "one native link observer"
+        );
+    }
+
+    pub(crate) fn link_end(&self) -> Option<&super::LinkEndObserver> {
+        self.link_end.get()
+    }
+
+    pub(crate) fn release_population(&self) {
+        drop(self.population.lock().take());
+    }
+
+    pub(crate) fn retire(&self, error: LinkStateError, report: impl FnOnce()) {
+        let (error, pending) = {
+            let mut entries = self.entries.write();
+            let error = entries.closed.get_or_insert(error).clone();
+            entries.bytes = 0;
+            (error, entries.map.take())
+        };
+        report();
+        self.release_population();
+        self.revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        for (_, delivery) in pending.into_iter().flatten() {
+            (self.fail)(delivery, error.clone());
+        }
+    }
+
     pub fn new(
         value: Option<UnsettledMap<T>>,
         limits: Option<UnsettledLimits>,
@@ -134,7 +166,8 @@ impl<T> Store<T> {
             test_hooks: Default::default(),
             size: T::bytes,
             fail: T::fail,
-            _population: population,
+            population: parking_lot::Mutex::new(population),
+            link_end: std::sync::OnceLock::new(),
         };
         {
             let mut write = store.write();
@@ -766,5 +799,33 @@ mod tests {
             Poll::Ready(Err(error.clone()))
         );
         assert_eq!(store.until_terminated(async {}).await, Err(error));
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn retirement_reports_before_releasing_the_link_slot() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let store = Store::<UnsettledMessage>::with_population(None, None, Some(permit)).unwrap();
+        let reported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let report = reported.clone();
+        let observed_slots = slots.clone();
+        let observer = crate::link::LinkEndObserver::new(move |_| {
+            assert_eq!(observed_slots.available_permits(), 0);
+            report.store(true, std::sync::atomic::Ordering::Release);
+        });
+        store.observe_link_end(observer.clone());
+        crate::link::LinkRetirement::Sender(std::sync::Arc::new(store))
+            .finish(crate::link::LinkEnd::Abandoned);
+        assert!(reported.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(
+            observer.end(),
+            Some(crate::link::LinkEnd::Abandoned)
+        ));
+        assert_eq!(slots.available_permits(), 1);
     }
 }

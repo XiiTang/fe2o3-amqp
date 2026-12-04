@@ -297,6 +297,7 @@ where
                             ))
                         })?;
                     }
+                    self.session.finish_detach_reply(attachment);
                 }
             }
             SessionFrameBody::End(end) => {
@@ -413,7 +414,7 @@ where
                 }
             }
             SessionControl::DeallocateLink(attachment) => {
-                self.session.deallocate_link(&attachment);
+                self.session.retire_link_allocation(&attachment);
             }
             SessionControl::Disposition(disposition) => {
                 let disposition = self.session.on_outgoing_disposition(disposition, None)?;
@@ -890,6 +891,7 @@ where
             }
             _ => SessionStopReason::Ended,
         };
+        self.session.retire_links(session_stop_reason.clone());
         let _ =
             connection::deallocate_session(&mut self.conn_control, self.session.outgoing_channel())
                 .await;

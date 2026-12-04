@@ -508,13 +508,23 @@ impl Receiver {
         for<'de> T: FromBody<'de> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
-        let reason = self
+        let retirement = self
             .inner
             .link
-            .session_stop_reason
-            .get()
-            .cloned()
-            .ok_or(RecvError::LinkStateError(LinkStateError::IllegalState))?;
+            .unsettled
+            .link_end()
+            .and_then(super::LinkEndObserver::end);
+        let reason = match retirement {
+            Some(super::LinkEnd::Detach { .. }) => SessionStopReason::Ended,
+            Some(super::LinkEnd::Session(reason)) => reason.clone(),
+            _ => self
+                .inner
+                .link
+                .session_stop_reason
+                .get()
+                .cloned()
+                .ok_or(RecvError::LinkStateError(LinkStateError::IllegalState))?,
+        };
         if let Some(close) = self.inner.self_close.take() {
             return Err(close.cause);
         }

@@ -246,6 +246,14 @@ where
         self.session.report_result(result)
     }
 
+    fn retire_links(&mut self, reason: SessionStopReason) {
+        self.session.retire_links(reason);
+    }
+
+    fn finish_detach_reply(&mut self, attachment: crate::endpoint::AttachmentId) {
+        self.session.finish_detach_reply(attachment);
+    }
+
     fn set_session_stop_reason(&mut self, reason: SessionStopReason) {
         self.session.set_session_stop_reason(reason)
     }

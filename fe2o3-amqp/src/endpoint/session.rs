@@ -35,6 +35,10 @@ pub(crate) trait Session {
     ///
     /// Only succeeds if the stop reason has not been recorded yet; a later
     /// call is a no-op (the first recorded reason wins).
+    fn retire_links(&mut self, _reason: SessionStopReason) {}
+
+    fn finish_detach_reply(&mut self, _attachment: crate::endpoint::AttachmentId) {}
+
     fn set_session_stop_reason(&mut self, reason: SessionStopReason);
 
     fn report_unsettled_capacity(&self, cause: &crate::link::UnsettledCapacityExceeded);

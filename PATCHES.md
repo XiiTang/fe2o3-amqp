@@ -1689,3 +1689,27 @@ follow the existing path.
 Regression selection uses tokio-util 0.7.20 and exercises both negotiated
 transport writers in engine_first_failure and clean_teardown, with the
 transport unit tests. Boundless resolves this version alongside russh-sftp.
+
+## Report an opted-in link's native retirement from its Session
+
+The upstream Session matches a Detach and forwards it to the link mailbox.
+Its public Sender Detach wait consumes that mailbox and cannot report an
+idle link's end. Upstream also supports suspension and reattachment. The
+opt-in observer lets Boundless retire a link on either peer Detach flag
+while preserving the peer's flag on the reply. A claimed closing exchange
+keeps its exact receipt and the CloseOnly reattachment where required.
+The Session owns the observer and Store through allocation, forwarded
+Attach, claimed Close, and destruction. Existing unobserved link behavior
+remains available to native users.
+
+The native Store takes unanswered settlements and publishes the checked
+retirement before waking them. Its population slot returns at retirement
+even when the endpoint's backing has another owner. Upstream has no
+Boundless Store population permit. The stopped-input receiver uses the
+exact retired link as proof of finite input when the Session survives.
+Boundless uses these paths in the AMQP 1.0 Attach, Send, receive and
+Coordinator owners.
+
+The Store regression checks publication before the permit returns.
+Boundless's closing-path regressions exercise matching flags, exact name
+and Store release, and reconnect while the original Reply is full.

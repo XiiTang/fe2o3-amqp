@@ -276,6 +276,118 @@ pub(crate) type AttachRefusalReporter = crate::session::Reporter<dyn std::error:
 /// The callback [`Builder::attach_refusal_reporter`](builder::Builder::attach_refusal_reporter) takes.
 pub type AttachRefusalReport = Arc<dyn Fn(&(dyn std::error::Error + 'static)) + Send + Sync>;
 
+/// The native Session's final evidence about an opted-in link.
+#[derive(Debug, Clone)]
+pub enum LinkEnd {
+    /// The exact peer Detach accepted by the Session.
+    Detach {
+        /// The peer's performative, including its original closed flag.
+        detach: Detach,
+        /// Whether the peer initiated the exchange.
+        remote_initiated: bool,
+    },
+    /// The Session retired the last route for the link.
+    Session(SessionStopReason),
+    /// A constructor lost its native route before finishing Attach.
+    Abandoned,
+}
+
+/// An observation of one native link, including its CloseOnly continuation.
+///
+/// The Session calls the reporter synchronously. It must not wait on a native
+/// endpoint or call back into the Session. Clones observe the same retirement.
+#[derive(Clone)]
+pub struct LinkEndObserver(Arc<LinkEndObservation>);
+
+struct LinkEndObservation {
+    end: OnceLock<LinkEnd>,
+    report: Arc<dyn Fn(&LinkEnd) + Send + Sync>,
+}
+
+impl std::fmt::Debug for LinkEndObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkEndObserver")
+            .field("end", &self.end())
+            .finish()
+    }
+}
+
+impl LinkEndObserver {
+    /// Observe the original link from native allocation to final retirement.
+    pub fn new(report: impl Fn(&LinkEnd) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(LinkEndObservation {
+            end: OnceLock::new(),
+            report: Arc::new(report),
+        }))
+    }
+
+    /// The proof of retirement, after the reporter has received it.
+    pub fn end(&self) -> Option<&LinkEnd> {
+        self.0.end.get()
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn retire(&self, reason: LinkEnd) {
+        if self.end().is_none() {
+            (self.0.report)(&reason);
+            let _ = self.0.end.set(reason);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum LinkRetirement {
+    Sender(ArcSenderUnsettledMap),
+    Receiver(ArcReceiverUnsettledMap),
+}
+
+impl LinkRetirement {
+    pub(crate) fn observer(&self) -> &LinkEndObserver {
+        match self {
+            Self::Sender(store) => store.link_end().expect("observed sender"),
+            Self::Receiver(store) => store.link_end().expect("observed receiver"),
+        }
+    }
+
+    pub(crate) fn finish(self, end: LinkEnd) {
+        let observer = self.observer().clone();
+        match &self {
+            Self::Sender(store) => {
+                let error = match &end {
+                    LinkEnd::Detach { detach, .. } if detach.closed => remote_close_error(detach),
+                    LinkEnd::Detach { detach, .. } => match &detach.error {
+                        Some(error) => LinkStateError::RemoteDetachedWithError(error.clone()),
+                        None => LinkStateError::RemoteDetached,
+                    },
+                    LinkEnd::Session(reason) => LinkStateError::SessionStopped(reason.clone()),
+                    LinkEnd::Abandoned => LinkStateError::IllegalState,
+                };
+                store.retire(error, || observer.retire(end));
+            }
+            Self::Receiver(store) => {
+                observer.retire(end);
+                store.release_population();
+            }
+        }
+    }
+}
+
+impl<O> LinkRelay<O> {
+    pub(crate) fn retirement(&self) -> Option<LinkRetirement> {
+        match self {
+            Self::Sender { unsettled, .. } => unsettled
+                .link_end()
+                .map(|_| LinkRetirement::Sender(unsettled.clone())),
+            Self::Receiver { unsettled, .. } => unsettled
+                .link_end()
+                .map(|_| LinkRetirement::Receiver(unsettled.clone())),
+        }
+    }
+}
+
 impl<R, T, F, M> Link<R, T, F, M>
 where
     R: role::IntoRole + Send + Sync,

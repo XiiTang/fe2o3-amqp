@@ -439,6 +439,8 @@ pub struct Session {
     // Attachments whose own detach/close has been sent and is still awaiting
     // the peer's answer
     pub(crate) close_pending: HashSet<OutputAttachment>,
+    pub(crate) retiring_links:
+        HashMap<AttachmentId, (crate::link::LinkRetirement, Option<crate::link::LinkEnd>)>,
     // The role in a route key belongs to the peer.
     pub(crate) delivery_tag_by_id: HashMap<(Role, DeliveryNumber), DeliveryRoute>,
     pub(crate) delivery_routes: transfer_queue::Routes,
@@ -766,6 +768,16 @@ impl endpoint::Session for Session {
         }
     }
 
+    fn retire_links(&mut self, reason: SessionStopReason) {
+        for (_, (link, selected)) in self.retiring_links.drain() {
+            link.finish(selected.unwrap_or_else(|| crate::link::LinkEnd::Session(reason.clone())));
+        }
+    }
+
+    fn finish_detach_reply(&mut self, attachment: AttachmentId) {
+        self.finish_link(attachment, crate::link::LinkEnd::Abandoned);
+    }
+
     fn set_session_stop_reason(&mut self, reason: SessionStopReason) {
         let _ = self.session_stop_reason.set(reason);
     }
@@ -836,7 +848,7 @@ impl endpoint::Session for Session {
             })
             .collect();
         for attachment in orphaned {
-            self.deallocate_link(&attachment);
+            self.retire_link_allocation(&attachment);
         }
 
         // check whether link name is duplciated
@@ -856,6 +868,13 @@ impl endpoint::Session for Session {
             id: attachment.id,
             declined: false,
         });
+        if let Some(retirement) = link_relay.as_ref().and_then(LinkRelay::retirement) {
+            // CloseOnly retains the original observer across wire handle allocation.
+            self.retiring_links
+                .retain(|_, (existing, _)| !existing.observer().same(retirement.observer()));
+            self.retiring_links
+                .insert(attachment.id, (retirement, None));
+        }
         let value = link_relay.map(|val| val.with_output_handle(attachment.clone()));
         self.link_by_name.insert(link_name, value);
         Ok(attachment)
@@ -890,6 +909,9 @@ impl endpoint::Session for Session {
                 LinkRelay::Sender { output_handle, .. }
                 | LinkRelay::Receiver { output_handle, .. } => output_handle.id != attachment.id,
             });
+        }
+        if removed {
+            self.finish_link(attachment.id, crate::link::LinkEnd::Abandoned);
         }
         removed
     }
@@ -933,6 +955,10 @@ impl endpoint::Session for Session {
     }
 
     async fn on_incoming_attach(&mut self, attach: Attach) -> Result<(), Self::Error> {
+        let input_handle = InputHandle::from(attach.handle.clone());
+        if self.link_by_input_handle.contains_key(&input_handle) {
+            return Err(SessionInnerError::HandleInUse);
+        }
         match self.link_by_name.get_mut(&attach.name) {
             Some(link) => match link.take() {
                 Some(mut relay) => {
@@ -967,8 +993,10 @@ impl endpoint::Session for Session {
                         *receiver_settle_mode = attach.rcv_settle_mode.clone();
                     }
 
-                    let input_handle = InputHandle::from(attach.handle.clone()); // handle is just a wrapper around u32
-                    relay.send(LinkFrame::Attach(attach)).await?;
+                    if let Err(error) = relay.send(LinkFrame::Attach(attach)).await {
+                        self.finish_link(relay.attachment_id(), crate::link::LinkEnd::Abandoned);
+                        return Err(error.into());
+                    }
                     self.install_relay(input_handle, relay);
 
                     Ok(())
@@ -1166,6 +1194,41 @@ impl endpoint::Session for Session {
                     // Ordinary detach already released its allocation on send;
                     // a half-open one kept this exact name/relay until now.
                     self.deallocate_link(&output_handle);
+                }
+
+                if let Some((_, selected)) = self.retiring_links.get_mut(&output_handle.id) {
+                    use crate::link::LinkEnd;
+                    if remote_initiated {
+                        *selected = Some(LinkEnd::Detach {
+                            detach: detach.clone(),
+                            remote_initiated: true,
+                        });
+                        return Ok(Some((
+                            Detach {
+                                handle: output_handle.clone().into(),
+                                closed: detach.closed,
+                                error: detach.error,
+                            },
+                            output_handle.id,
+                        )));
+                    }
+                    if detach.closed {
+                        self.finish_link(
+                            output_handle.id,
+                            LinkEnd::Detach {
+                                detach: detach.clone(),
+                                remote_initiated: false,
+                            },
+                        );
+                    }
+                    if link
+                        .send(LinkFrame::Detach(detach, output_handle.id))
+                        .await
+                        .is_err()
+                    {
+                        self.finish_link(output_handle.id, LinkEnd::Abandoned);
+                    }
+                    return Ok(None);
                 }
 
                 // Forward the detach into the link engine. If the peer
@@ -1546,6 +1609,25 @@ cfg_transaction! {
         ) -> Result<Result<Accepted, TransactionError>, Self::Error> {
             // FIXME: This should be impossible
             Ok(Err(TransactionError::UnknownId))
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let reason = self
+            .session_stop_reason
+            .get()
+            .cloned()
+            .unwrap_or(SessionStopReason::Ended);
+        endpoint::Session::retire_links(self, reason);
+    }
+}
+
+impl Session {
+    fn finish_link(&mut self, attachment: AttachmentId, reason: crate::link::LinkEnd) {
+        if let Some((link, selected)) = self.retiring_links.remove(&attachment) {
+            link.finish(selected.unwrap_or(reason));
         }
     }
 }

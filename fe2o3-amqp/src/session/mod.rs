@@ -118,7 +118,7 @@ impl<R> Drop for SessionHandle<R> {
 }
 
 /// A Close request for one original link on its original Session.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LinkClose {
     outgoing: transfer_queue::Sender,
     link: crate::link::LinkEndObserver,

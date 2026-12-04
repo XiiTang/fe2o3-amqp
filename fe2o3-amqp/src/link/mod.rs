@@ -302,6 +302,7 @@ pub struct LinkEndObserver(Arc<LinkEndObservation>);
 struct LinkEndObservation {
     end: OnceLock<LinkEnd>,
     report: Arc<dyn Fn(&LinkEnd) + Send + Sync>,
+    admit: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl std::fmt::Debug for LinkEndObserver {
@@ -315,10 +316,23 @@ impl std::fmt::Debug for LinkEndObserver {
 impl LinkEndObserver {
     /// Observe the original link from native allocation to final retirement.
     pub fn new(report: impl Fn(&LinkEnd) + Send + Sync + 'static) -> Self {
+        Self::with_admission(|| true, report)
+    }
+
+    /// Bind the observer only after the Session accepts this allocation.
+    pub fn with_admission(
+        admit: impl Fn() -> bool + Send + Sync + 'static,
+        report: impl Fn(&LinkEnd) + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(LinkEndObservation {
             end: OnceLock::new(),
             report: Arc::new(report),
+            admit: Box::new(admit),
         }))
+    }
+
+    pub(crate) fn admit(&self) -> bool {
+        (self.0.admit)()
     }
 
     /// The proof of retirement, after the reporter has received it.

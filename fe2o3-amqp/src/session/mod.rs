@@ -856,6 +856,22 @@ impl endpoint::Session for Session {
             return Err(AllocLinkError::DuplicatedLinkName);
         }
 
+        let retirement = link_relay.as_ref().and_then(LinkRelay::retirement);
+        if let Some(link) = &retirement {
+            let continuation = self
+                .retiring_links
+                .values()
+                .any(|(earlier, _)| earlier.observer().same(link.observer()));
+            if !continuation && !link.observer().admit() {
+                return Err(AllocLinkError::SessionStopped(
+                    self.session_stop_reason
+                        .get()
+                        .cloned()
+                        .unwrap_or(SessionStopReason::Ended),
+                ));
+            }
+        }
+
         // get a new entry index
         let entry = self.link_name_by_output_handle.vacant_entry();
         let attachment = OutputAttachment {
@@ -868,7 +884,7 @@ impl endpoint::Session for Session {
             id: attachment.id,
             declined: false,
         });
-        if let Some(retirement) = link_relay.as_ref().and_then(LinkRelay::retirement) {
+        if let Some(retirement) = retirement {
             // CloseOnly retains the original observer across wire handle allocation.
             self.retiring_links
                 .retain(|_, (existing, _)| !existing.observer().same(retirement.observer()));

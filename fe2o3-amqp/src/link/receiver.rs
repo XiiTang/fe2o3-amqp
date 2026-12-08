@@ -358,27 +358,10 @@ impl Receiver {
         Ok(())
     }
 
-    /// Drain in-flight deliveries while waiting for an explicit suspension reply.
-    pub async fn recv_detaching_exact<T, O, F, G, E>(
-        &mut self,
-        observer: &mut O,
-        before: &mut F,
-    ) -> Result<ReceiverDetachStep<T>, ReceiverDetachError<E>>
-    where
-        for<'de> T: FromBody<'de> + Send,
-        O: ReceiverTransferObserver + ?Sized,
-        F: FnMut() -> Result<G, E> + Send,
-        G: Send,
-        E: Send,
-    {
-        self.recv_end_prefix(observer, before, false).await
-    }
-
     async fn recv_end_prefix<T, O, F, G, E>(
         &mut self,
         observer: &mut O,
         before: &mut F,
-        closing: bool,
     ) -> Result<ReceiverDetachStep<T>, ReceiverDetachError<E>>
     where
         for<'de> T: FromBody<'de> + Send,
@@ -392,13 +375,12 @@ impl Receiver {
                 return Ok(ReceiverDetachStep::SelfClosing);
             }
             let state = self.inner.link.local_state();
-            if !(matches!(state, super::state::LinkState::DetachSent)
-                || closing
-                    && matches!(
-                        state,
-                        super::state::LinkState::Attached | super::state::LinkState::CloseSent
-                    ))
-            {
+            if !matches!(
+                state,
+                super::state::LinkState::DetachSent
+                    | super::state::LinkState::Attached
+                    | super::state::LinkState::CloseSent
+            ) {
                 return Err(ReceiverDetachError::Receive(
                     LinkStateError::IllegalState.into(),
                 ));
@@ -441,7 +423,7 @@ impl Receiver {
                     let closed = detach.closed;
                     let error = detach.error.clone();
                     if closed {
-                        if closing && matches!(state, super::state::LinkState::CloseSent) {
+                        if matches!(state, super::state::LinkState::CloseSent) {
                             self.inner.link.on_detach_reply(detach).map_err(|error| {
                                 ReceiverDetachError::Exchange(super::LinkExchangeError::Detach(
                                     error,
@@ -449,7 +431,7 @@ impl Receiver {
                             })?;
                             return Ok(ReceiverDetachStep::Closed { error });
                         }
-                        if closing && matches!(state, super::state::LinkState::Attached) {
+                        if matches!(state, super::state::LinkState::Attached) {
                             let applied = self.inner.link.apply_remote_detach_outcome(detach);
                             if matches!(applied, Err(super::ApplyRemoteDetachError::IllegalState)) {
                                 return Err(ReceiverDetachError::Receive(
@@ -622,7 +604,7 @@ impl Receiver {
             }
             _ => {}
         }
-        self.recv_end_prefix(observer, before, true).await
+        self.recv_end_prefix(observer, before).await
     }
 
     /// Creates a builder for the [`Receiver`]
@@ -3197,7 +3179,7 @@ mod tests {
                 Ok::<_, std::io::Error>(CorrelationGuard(dropped.clone()))
             };
             for id in [1, 2] {
-                let ReceiverDetachStep::Delivery(delivery)=receiver.recv_detaching_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(&mut progress,&mut before).await.unwrap() else {panic!("in-flight complete delivery")};
+                let ReceiverDetachStep::Delivery(delivery)=receiver.close_in_place_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(false,&mut progress,&mut before).await.unwrap() else {panic!("in-flight complete delivery")};
                 assert_eq!(*delivery.delivery_id(), id);
                 let data: Vec<u8> = delivery
                     .body()
@@ -3208,7 +3190,7 @@ mod tests {
                 assert_eq!(data, [7, 8]);
             }
             if closed {
-                let (result,_)=tokio::join!(receiver.recv_detaching_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(&mut progress,&mut before),
+                let (result,_)=tokio::join!(receiver.close_in_place_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(false,&mut progress,&mut before),
                     drive_exact_end(control,outgoing,incoming,peer_sender_attach(),|| {assert_eq!(calls.load(Ordering::Acquire),1);assert!(!dropped.load(Ordering::Acquire));},|| {assert!(!dropped.load(Ordering::Acquire));None}));
                 assert!(matches!(
                     result.unwrap(),
@@ -3216,7 +3198,7 @@ mod tests {
                 ));
                 assert!(dropped.load(Ordering::Acquire));
             } else {
-                assert!(matches!(receiver.recv_detaching_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(&mut progress,&mut before).await.unwrap(),ReceiverDetachStep::Suspended {error:None}));
+                assert!(matches!(receiver.close_in_place_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(false,&mut progress,&mut before).await.unwrap(),ReceiverDetachStep::Suspended {error:None}));
                 assert_eq!(calls.load(Ordering::Acquire), 0);
                 assert!(outgoing.try_recv().is_err());
             }
@@ -3519,7 +3501,7 @@ mod tests {
                 other => panic!("{other:?}"),
             },
             1 => match receiver
-                .recv_detaching_exact(observer, &mut || Ok::<_, std::io::Error>(()))
+                .close_in_place_exact(false, observer, &mut || Ok::<_, std::io::Error>(()))
                 .await
                 .unwrap()
             {
@@ -3969,7 +3951,7 @@ mod tests {
                     if mode == 0 {
                         assert!(matches!(receiver.recv_observed::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_>(&mut progress).await.unwrap(),ReceiverReadStep::SelfClosing));
                     } else {
-                        assert!(matches!(receiver.recv_detaching_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(&mut progress,&mut before).await.unwrap(),ReceiverDetachStep::SelfClosing));
+                        assert!(matches!(receiver.close_in_place_exact::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>,_,_,_,_>(false,&mut progress,&mut before).await.unwrap(),ReceiverDetachStep::SelfClosing));
                     }
                     assert!(expected(fault, receiver.self_close_cause().unwrap()));
                     assert!(outgoing.try_recv().is_err());

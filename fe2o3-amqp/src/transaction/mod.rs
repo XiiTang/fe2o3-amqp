@@ -602,11 +602,6 @@ impl<'t> Transaction<'t> {
             discharge_started: false,
         })
     }
-
-    /// True after an interrupted or failed discharge; another discharge is never inferred.
-    pub fn discharge_outcome_unknown(&self) -> bool {
-        self.discharge_started && !self.is_discharged
-    }
 }
 
 impl TransactionPosting for Transaction<'_> {}

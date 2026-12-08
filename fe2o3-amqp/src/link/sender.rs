@@ -126,19 +126,6 @@ impl Sender {
         super::shared_inner::close_exact(&mut self.inner, peer_suspended, &mut before).await
     }
 
-    /// Suspend in place and retain correlation through a crossed mandatory close.
-    pub async fn detach_borrowed_exact<F, G, E>(
-        &mut self,
-        mut before: F,
-    ) -> Result<(), super::LinkExchangeError<SenderAttachError, E>>
-    where
-        F: FnMut() -> Result<G, E> + Send,
-        G: Send,
-        E: Send,
-    {
-        super::shared_inner::detach_exact(&mut self.inner, &mut before).await
-    }
-
     /// Creates a builder for [`Sender`] link
     pub fn builder(
     ) -> builder::Builder<role::SenderMarker, Target, WithoutName, WithSource, WithoutTarget> {
@@ -1370,45 +1357,6 @@ impl DetachedSender {
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn every_crossed_exchange_arms_exactly_one_reattach() {
-        use crate::link::test_util::{drive_exact_end, CorrelationGuard};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let (inner, control, outgoing, incoming) = make_sender_inner_with_channels(4096);
-        let mut sender = Sender { inner };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let dropped = Arc::new(AtomicBool::new(false));
-        let (result, detaches) = tokio::join!(
-            sender.detach_borrowed_exact(|| {
-                calls.fetch_add(1, Ordering::AcqRel);
-                Ok::<_, std::io::Error>(CorrelationGuard(dropped.clone()))
-            }),
-            drive_exact_end(
-                control,
-                outgoing,
-                incoming,
-                peer_receiver_attach(),
-                || {
-                    assert_eq!(calls.load(Ordering::Acquire), 1);
-                    assert!(!dropped.load(Ordering::Acquire));
-                },
-                || {
-                    assert!(!dropped.load(Ordering::Acquire));
-                    None
-                }
-            )
-        );
-        assert!(matches!(
-            result,
-            Err(super::super::LinkExchangeError::Detach(
-                DetachError::ClosedByRemote
-            ))
-        ));
-        assert_eq!(detaches, 2);
-        assert_eq!(calls.load(Ordering::Acquire), 1);
-        assert!(dropped.load(Ordering::Acquire));
-    }
-
     #[tokio::test]
     async fn reattach_errors_keep_phase_and_drop_correlation() {
         use super::super::LinkExchangeError;

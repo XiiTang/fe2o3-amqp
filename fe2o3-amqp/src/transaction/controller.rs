@@ -302,43 +302,10 @@ impl Controller {
 
     /// Close the link
     pub async fn close(self) -> Result<(), link::DetachError> {
-        self.close_retained().await
-    }
-
-    /// Close without consuming ownership. An interrupted waiter retains the
-    /// native endpoint so its owner can inspect and stop its parent safely.
-    pub async fn close_retained(&self) -> Result<(), link::DetachError> {
-        self.close_retained_inner(None).await
-    }
-    /// Retained close with dispatch metadata that survives cancellation.
-    pub async fn close_retained_tracked(
-        &self,
-        dispatch: Arc<AtomicBool>,
-    ) -> Result<(), link::DetachError> {
-        self.close_retained_inner(Some(dispatch)).await
-    }
-    async fn close_retained_inner(
-        &self,
-        dispatch: Option<Arc<AtomicBool>>,
-    ) -> Result<(), link::DetachError> {
         let mut guard = self.inner.lock().await;
         let inner = guard.as_mut().expect("retained controller");
-        inner.link.operation_dispatch = dispatch;
+        inner.link.operation_dispatch = None;
         inner.close_with_error(None).await
-    }
-    /// Attach a coordinator with dispatch metadata at the native queue boundary.
-    pub async fn attach_with_coordinator_tracked<R>(
-        session: &mut SessionHandle<R>,
-        name: impl Into<String>,
-        coordinator: Coordinator,
-        dispatch: Arc<AtomicBool>,
-    ) -> Result<Self, SenderAttachError> {
-        Self::builder()
-            .name(name)
-            .coordinator(coordinator)
-            .sender_settle_mode(SenderSettleMode::Unsettled)
-            .attach_tracked(session, dispatch)
-            .await
     }
 
     /// The coordinator capabilities from the peer's Attach.

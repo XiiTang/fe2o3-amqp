@@ -182,11 +182,6 @@ impl OwnedTransaction {
             discharge_started: false,
         })
     }
-
-    /// True when the one explicit discharge has no confirmed result.
-    pub fn discharge_outcome_unknown(&self) -> bool {
-        self.discharge_started && !self.is_discharged
-    }
 }
 
 impl TransactionPosting for OwnedTransaction {}

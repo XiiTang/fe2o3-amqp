@@ -30,6 +30,19 @@ AMQP 1.0 driver's frame, performative and SASL decoding
 deserializer directly, because the fork's `from_slice` refuses the same input
 first at that scan. Retire the cherry-pick at the next release.
 
+## Removed entries Boundless does not call
+
+`Sender::detach_borrowed_exact` (with the shared `detach_exact` it alone
+used), `Receiver::recv_detaching_exact`, `Controller::close_retained_tracked`,
+`Controller::attach_with_coordinator_tracked` and both
+`discharge_outcome_unknown` accessors were removed: Boundless calls none of
+them. `Controller::close_retained` went too; `Controller::close` closes the
+retained link itself and still consumes the controller. The receiver's end-of-link drain serves only the
+exact close, which accepts a link already in DetachSent, so the receiver
+tests that drove a drain after `request_detach` now drive
+`close_in_place_exact`; the sender test of the removed suspension entry is
+gone.
+
 ## Retained additions
 
 - Bounded codec/message admission and shared partial-receive reservations.
@@ -463,11 +476,10 @@ validates terminus/role/handle/settle fields, and rejects incomplete
 reconciliation rather than replaying a delivery. This extends the earlier
 partial-transfer and detached-attachment patches above.
 
-The public sender entries are `close_in_place_exact<F,G,E>(&mut self,
-peer_suspended:bool,before:F)` and `detach_borrowed_exact<F,G,E>(&mut self,
-before:F)`, returning `Result<(),LinkExchangeError<SenderAttachError,E>>`;
-the receiver has the corresponding exact close and the receive/suspension
-entries below. The callback is `FnMut()->Result<G,E>+Send`, with G/E Send;
+The public sender entry is `close_in_place_exact<F,G,E>(&mut self,
+peer_suspended:bool,before:F)`, returning
+`Result<(),LinkExchangeError<SenderAttachError,E>>`; the receiver has the
+corresponding exact close and the receive entries below. The callback is `FnMut()->Result<G,E>+Send`, with G/E Send;
 it runs before reallocation and its guard stays owned through actual closing
 reply or failure. `LinkExchangeError<A,E>` retains Attach, Detach and
 Correlation phases, with phase-only Display and typed sources. Only the shared
@@ -477,10 +489,11 @@ helpers remain pub(super). `Controller::close_retained_tracked_exact` takes
 returns the sender phase error, and holds its existing native inner mutex
 through the exchange. It performs no business resume or Discharge.
 
-The public receiver `recv_detaching_exact<T,O,F,G,E>(&mut self,&mut O,&mut F)`
+The receiver's `close_in_place_exact<T,O,F,G,E>(&mut self,bool,&mut O,&mut F)`
 returns `Result<ReceiverDetachStep<T>,ReceiverDetachError<E>>`. Its Delivery,
 SelfClosing, Suspended and Closed steps keep normal Transfer and partial-body
-processing during suspension; no generic frame-discarding wait is used there.
+processing while the end is in flight, including after an explicit
+`request_detach`; no generic frame-discarding wait is used there.
 `recv_collecting_stopped<T,O>(&mut self,&mut O)` checks the original native
 session stop before any queue movement, drains through that same parser and
 returns Delivery/Drained/Closed or the actual receive fault without new wire

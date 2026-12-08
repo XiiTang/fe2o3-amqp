@@ -925,12 +925,22 @@ impl endpoint::Session for Session {
         tracing::trace!(frame = ?detach);
         #[cfg(feature = "log")]
         log::trace!("RECV frame = {:?}", detach);
+        let input_handle = InputHandle::from(detach.handle.clone());
+        let closing = detach.closed || detach.error.is_some();
         // Remove the link by input handle
-        match self
-            .link_by_input_handle
-            .remove(&InputHandle::from(detach.handle.clone()))
-        {
+        match self.link_by_input_handle.remove(&input_handle) {
             Some(mut link) => {
+                if closing {
+                    // §2.7.6: deliveries of a link closed or detached with an
+                    // error are no longer live. Their routes and queued
+                    // transfers are keyed by the peer's input handle, which
+                    // the peer may now reuse for another link.
+                    self.delivery_tag_by_id
+                        .retain(|_, (handle, _)| *handle != input_handle);
+                    self.remote_incoming_window_exhausted_buffer
+                        .retain(|(handle, ..)| *handle != input_handle);
+                }
+
                 let output_handle = match &link {
                     LinkRelay::Sender { output_handle, .. }
                     | LinkRelay::Receiver { output_handle, .. } => output_handle.clone(),
@@ -1271,11 +1281,12 @@ mod tests {
     use std::sync::{Arc, OnceLock};
 
     use super::{
-        num_messages_settled_by_disposition, Builder, DeliveryTag, Handle, InputHandle, Payload,
-        Role, Session, SessionFrame, SessionFrameBody, SessionInnerError, SessionOutgoingItem,
-        SessionState, Transfer, DEFAULT_WINDOW,
+        num_messages_settled_by_disposition, Builder, DeliveryTag, Detach, Flow, Handle,
+        InputHandle, Payload, Role, Session, SessionFrame, SessionFrameBody, SessionInnerError,
+        SessionOutgoingItem, SessionState, Transfer, DEFAULT_WINDOW,
     };
     use crate::endpoint::{OutgoingChannel, Session as _};
+    use fe2o3_amqp_types::definitions::{AmqpError, Error};
 
     fn mapped_session() -> Session {
         Builder::new()
@@ -1638,5 +1649,208 @@ mod tests {
         assert!(matches!(error, SessionInnerError::IllegalState));
         assert_eq!(session.next_outgoing_delivery_id, delivery_start);
         assert_eq!(session.next_outgoing_id, transfer_start);
+    }
+
+    /// What the application's `send` waits on for the outcome of a delivery.
+    type SettlementRx = tokio::sync::oneshot::Receiver<
+        Result<Option<fe2o3_amqp_types::messaging::DeliveryState>, crate::link::LinkStateError>,
+    >;
+
+    /// An unsettled map holding one delivery with `tag`, as `Sender::send`
+    /// records it before the transfer reaches the session.
+    fn unsettled_with(tag: &DeliveryTag) -> (crate::link::ArcSenderUnsettledMap, SettlementRx) {
+        let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
+        let mut map = fe2o3_amqp_types::primitives::OrderedMap::new();
+        map.insert(
+            tag.clone(),
+            crate::link::delivery::UnsettledMessage::new(
+                Payload::from_static(b"msg"),
+                None,
+                0,
+                settle_tx,
+            ),
+        );
+        (Arc::new(parking_lot::RwLock::new(Some(map))), settle_rx)
+    }
+
+    /// Registers a sender link with `unsettled` on the peer's `input_handle`.
+    fn attach_sender(
+        session: &mut Session,
+        name: &str,
+        input_handle: InputHandle,
+        unsettled: crate::link::ArcSenderUnsettledMap,
+    ) {
+        use crate::link::state::{LinkFlowState, LinkFlowStateInner};
+
+        let flow_state = Arc::new(LinkFlowState::sender(LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 0,
+            available: 0,
+            drain: false,
+            properties: None,
+        }));
+        let producer = crate::util::Producer::new(Arc::new(tokio::sync::Notify::new()), flow_state);
+        let (link_tx, _link_rx) = tokio::sync::mpsc::channel(4);
+        let relay = crate::link::LinkRelay::new_sender(link_tx, producer, unsettled);
+        session
+            .allocate_incoming_link(name.to_string(), relay, input_handle)
+            .expect("allocate link");
+    }
+
+    /// Sends the first transfer of an unsettled delivery on handle 0 and
+    /// returns the frame if it went out.
+    fn send_unsettled(session: &mut Session, tag: &DeliveryTag) -> Option<SessionOutgoingItem> {
+        session
+            .on_outgoing_transfer(
+                InputHandle(0),
+                transfer(Some(tag.clone()), false),
+                Payload::from_static(b"msg"),
+                true,
+            )
+            .expect("outgoing transfer")
+    }
+
+    /// The peer accepts and settles delivery-id `id`.
+    fn accept(session: &mut Session, id: u32) {
+        use fe2o3_amqp_types::{
+            messaging::{Accepted, DeliveryState},
+            performatives::Disposition,
+        };
+        session
+            .on_incoming_disposition(Disposition {
+                role: Role::Receiver,
+                first: id,
+                last: None,
+                settled: true,
+                state: Some(DeliveryState::Accepted(Accepted {})),
+                batchable: false,
+            })
+            .expect("incoming disposition");
+    }
+
+    /// The peer detaches handle 0; the reply detach releases our handle.
+    async fn peer_detach(session: &mut Session, closed: bool, error: Option<Error>) {
+        let reply = session
+            .on_incoming_detach(Detach {
+                handle: Handle(0),
+                closed,
+                error,
+            })
+            .await
+            .expect("incoming detach")
+            .expect("reply detach");
+        session.on_outgoing_detach(reply, false);
+    }
+
+    /// After the peer closes a link, or detaches it with an error, and reuses
+    /// its handle for a new link, a late disposition for the old delivery-id
+    /// must not settle the new link's delivery with the same tag. Sender tags
+    /// are the link's delivery-count, so a new link reuses them.
+    async fn late_disposition_after_detach(closed: bool, error: Option<Error>) {
+        let mut session = mapped_session();
+        session.remote_incoming_window = 8;
+        let tag = DeliveryTag::from(0u32.to_be_bytes().to_vec());
+
+        let (old_unsettled, _old_rx) = unsettled_with(&tag);
+        attach_sender(&mut session, "old", InputHandle(0), old_unsettled);
+        let old = as_transfer(send_unsettled(&mut session, &tag).expect("not buffered"));
+        assert_eq!(old.delivery_id, Some(0));
+
+        peer_detach(&mut session, closed, error).await;
+        let routes_after_detach = session.delivery_tag_by_id.len();
+
+        let (new_unsettled, mut new_rx) = unsettled_with(&tag);
+        attach_sender(&mut session, "new", InputHandle(0), new_unsettled);
+        let new = as_transfer(send_unsettled(&mut session, &tag).expect("not buffered"));
+        assert_eq!(new.delivery_id, Some(1));
+
+        accept(&mut session, 0);
+        assert!(
+            new_rx.try_recv().is_err(),
+            "the old delivery's disposition must not settle the new link's delivery"
+        );
+        assert_eq!(
+            routes_after_detach, 0,
+            "the detached link's routes must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_detach_drops_delivery_routes() {
+        late_disposition_after_detach(true, None).await;
+    }
+
+    #[tokio::test]
+    async fn detach_with_error_drops_delivery_routes() {
+        let error = Error::new(AmqpError::InternalError, None, None);
+        late_disposition_after_detach(false, Some(error)).await;
+    }
+
+    /// §2.7.6: the deliveries of a suspended link are still live, so a late
+    /// disposition reaches the link once it is resumed on the same handle.
+    #[tokio::test]
+    async fn suspending_detach_keeps_delivery_routes() {
+        use fe2o3_amqp_types::messaging::DeliveryState;
+
+        let mut session = mapped_session();
+        session.remote_incoming_window = 8;
+        let tag = DeliveryTag::from(0u32.to_be_bytes().to_vec());
+
+        let (unsettled, mut rx) = unsettled_with(&tag);
+        attach_sender(&mut session, "link", InputHandle(0), unsettled.clone());
+        send_unsettled(&mut session, &tag).expect("not buffered");
+
+        peer_detach(&mut session, false, None).await;
+        attach_sender(&mut session, "link", InputHandle(0), unsettled);
+        accept(&mut session, 0);
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Ok(Some(DeliveryState::Accepted(_))))
+        ));
+    }
+
+    /// A transfer queued while the peer's window is exhausted must not go out
+    /// after the peer closes its link, nor register a route on the handle the
+    /// peer may have reused.
+    #[tokio::test]
+    async fn closing_detach_drops_queued_transfers() {
+        let mut session = mapped_session();
+        session.remote_incoming_window = 0;
+        let tag = DeliveryTag::from(0u32.to_be_bytes().to_vec());
+
+        let (old_unsettled, mut old_rx) = unsettled_with(&tag);
+        attach_sender(&mut session, "old", InputHandle(0), old_unsettled);
+        assert!(send_unsettled(&mut session, &tag).is_none(), "queued");
+
+        peer_detach(&mut session, true, None).await;
+        let (new_unsettled, _new_rx) = unsettled_with(&tag);
+        attach_sender(&mut session, "new", InputHandle(0), new_unsettled);
+
+        let reopened = session
+            .on_incoming_flow(Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 8,
+                next_outgoing_id: 0,
+                outgoing_window: 8,
+                handle: None,
+                delivery_count: None,
+                link_credit: None,
+                available: None,
+                drain: false,
+                echo: false,
+                properties: None,
+            })
+            .await
+            .expect("incoming flow");
+
+        assert!(reopened.is_none(), "the queued transfer must not go out");
+        assert!(session.delivery_tag_by_id.is_empty());
+        // The link's own unsettled state fails the delivery.
+        assert!(matches!(
+            old_rx.try_recv(),
+            Ok(Err(crate::link::LinkStateError::RemoteClosed))
+        ));
     }
 }

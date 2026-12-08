@@ -926,11 +926,16 @@ impl endpoint::Session for Session {
         #[cfg(feature = "log")]
         log::trace!("RECV frame = {:?}", detach);
         // Remove the link by input handle
-        match self
-            .link_by_input_handle
-            .remove(&InputHandle::from(detach.handle.clone()))
-        {
+        let input_handle = InputHandle::from(detach.handle.clone());
+        match self.link_by_input_handle.remove(&input_handle) {
             Some(mut link) => {
+                // Forget the delivery-ids of the link's unsettled deliveries.
+                // The peer may reuse the handle for a new link whose deliveries
+                // carry the same tags, so a late disposition for one of them
+                // must not reach the new link.
+                self.delivery_tag_by_id
+                    .retain(|_, (h, _)| *h != input_handle);
+
                 let output_handle = match &link {
                     LinkRelay::Sender { output_handle, .. }
                     | LinkRelay::Receiver { output_handle, .. } => output_handle.clone(),
@@ -1638,5 +1643,142 @@ mod tests {
         assert!(matches!(error, SessionInnerError::IllegalState));
         assert_eq!(session.next_outgoing_delivery_id, delivery_start);
         assert_eq!(session.next_outgoing_id, transfer_start);
+    }
+
+    /// What the application's `send` waits on for the outcome of a delivery.
+    type SettlementRx = tokio::sync::oneshot::Receiver<
+        Result<Option<fe2o3_amqp_types::messaging::DeliveryState>, crate::link::LinkStateError>,
+    >;
+
+    /// Registers a sender link on the peer's `input_handle` and records one
+    /// unsettled delivery with `tag` on it, as `Sender::send` does before the
+    /// transfer reaches the session.
+    fn attach_sender_with_unsettled(
+        session: &mut Session,
+        name: &str,
+        input_handle: InputHandle,
+        tag: &DeliveryTag,
+    ) -> (crate::link::ArcSenderUnsettledMap, SettlementRx) {
+        use crate::link::{
+            delivery::UnsettledMessage,
+            state::{LinkFlowState, LinkFlowStateInner},
+            LinkRelay,
+        };
+        use crate::util::Producer;
+
+        let flow_state = Arc::new(LinkFlowState::sender(LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 0,
+            available: 0,
+            drain: false,
+            properties: None,
+        }));
+        let producer = Producer::new(Arc::new(tokio::sync::Notify::new()), flow_state);
+        let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
+        let mut map = fe2o3_amqp_types::primitives::OrderedMap::new();
+        map.insert(
+            tag.clone(),
+            UnsettledMessage::new(Payload::from_static(b"msg"), None, 0, settle_tx),
+        );
+        let unsettled = Arc::new(parking_lot::RwLock::new(Some(map)));
+        let (link_tx, _link_rx) = tokio::sync::mpsc::channel(4);
+        let relay = LinkRelay::new_sender(link_tx, producer, unsettled.clone());
+        session
+            .allocate_incoming_link(name.to_string(), relay, input_handle)
+            .expect("allocate link");
+        (unsettled, settle_rx)
+    }
+
+    /// When the peer detaches a link, the session must forget the delivery-ids
+    /// of the link's unsettled deliveries. Otherwise a late disposition for one
+    /// of them is routed by the peer's handle to a new link that reuses the
+    /// handle, and settles the new link's delivery that has the same tag.
+    #[tokio::test]
+    async fn incoming_detach_drops_delivery_routes_of_the_link() {
+        use fe2o3_amqp_types::{
+            messaging::{Accepted, DeliveryState},
+            performatives::{Detach, Disposition},
+        };
+
+        let mut session = mapped_session();
+        session.remote_incoming_window = 8;
+        // Sender tags are the link's delivery-count, so a new link reuses them.
+        let tag = DeliveryTag::from(0u32.to_be_bytes().to_vec());
+
+        // Old link on the peer's handle 0 with unsettled delivery-id 0.
+        let (_old_unsettled, _old_settle_rx) =
+            attach_sender_with_unsettled(&mut session, "old", InputHandle(0), &tag);
+        let first = as_transfer(
+            session
+                .on_outgoing_transfer(
+                    InputHandle(0),
+                    transfer(Some(tag.clone()), false),
+                    Payload::from_static(b"old"),
+                    true,
+                )
+                .expect("old transfer")
+                .expect("not buffered"),
+        );
+        assert_eq!(first.delivery_id, Some(0));
+
+        // The peer detaches the link; the reply detach releases our handle.
+        let reply = session
+            .on_incoming_detach(Detach {
+                handle: Handle(0),
+                closed: true,
+                error: None,
+            })
+            .await
+            .expect("incoming detach")
+            .expect("reply detach");
+        session.on_outgoing_detach(reply, false);
+        assert!(
+            !session
+                .delivery_tag_by_id
+                .contains_key(&(Role::Receiver, 0)),
+            "the route of the detached link's delivery-id 0 must be dropped"
+        );
+
+        // A new link on the reused handle 0 sends delivery-id 1 with the same tag.
+        let (new_unsettled, mut new_settle_rx) =
+            attach_sender_with_unsettled(&mut session, "new", InputHandle(0), &tag);
+        let second = as_transfer(
+            session
+                .on_outgoing_transfer(
+                    InputHandle(0),
+                    transfer(Some(tag.clone()), false),
+                    Payload::from_static(b"new"),
+                    true,
+                )
+                .expect("new transfer")
+                .expect("not buffered"),
+        );
+        assert_eq!(second.delivery_id, Some(1));
+
+        // A late disposition for the old delivery-id 0.
+        session
+            .on_incoming_disposition(Disposition {
+                role: Role::Receiver,
+                first: 0,
+                last: None,
+                settled: true,
+                state: Some(DeliveryState::Accepted(Accepted {})),
+                batchable: false,
+            })
+            .expect("incoming disposition");
+
+        // The new link's delivery is still unsettled and its sender got nothing.
+        assert!(
+            new_settle_rx.try_recv().is_err(),
+            "the new link's delivery must not be settled by the old delivery's disposition"
+        );
+        assert!(new_unsettled
+            .read()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&tag)));
+        assert!(session
+            .delivery_tag_by_id
+            .contains_key(&(Role::Receiver, 1)));
     }
 }

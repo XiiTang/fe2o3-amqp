@@ -13,6 +13,23 @@ onto the existing upstream-based `main` at
 `8fd06bc36f2e3819ba4f01256b6688a2ce0d627a` (fe2o3-amqp 0.18.1).
 The previous branch remains historical evidence, not a second maintenance line.
 
+## Upstream fix carried until the next release
+
+Upstream commit 437588e3 (#441, "reject malformed compound lengths"), merged
+on upstream main after v0.18.4 and not yet released, is cherry-picked: checked
+arithmetic for compound sizes, counts and encoded lengths, with its tests. In
+four `serde_amqp/src/de.rs` places it replaced this fork's own `checked_sub`
+offset checks with upstream's `checked_body_len`, which answers
+`InvalidLength` where the fork answered `InvalidValue`. The fork's
+`MAX_ARRAY_COUNT` cap and empty-array guards stay. The fork's admission scan
+already refuses undersized compounds before these deserializers run, so no
+Boundless answer changes. Boundless reaches these deserializers through the
+AMQP 1.0 driver's frame, performative and SASL decoding
+(`src/protocols/amqp1/auth.rs`), covered by `protocols::amqp1` and the AMQP
+1.0 real peer. Upstream's new length tests decode with the
+deserializer directly, because the fork's `from_slice` refuses the same input
+first at that scan. Retire the cherry-pick at the next release.
+
 ## Retained additions
 
 - Bounded codec/message admission and shared partial-receive reservations.

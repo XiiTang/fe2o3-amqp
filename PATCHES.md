@@ -1703,3 +1703,10 @@ transport failure. A second Begin cannot replace a live channel binding.
 The decoder uses the local receive limit. The encoder reserves four bytes
 of the peer's limit for the size field. Correct the reversed descriptions
 and check both codec limits together.
+
+## Strict Clippy for the transaction build
+
+Compile the unsettled store convenience constructor for its test and
+acceptor callers. Name the answer observer type and use the sender link for
+the attachment and stop reason when sending a disposition. Remove a redundant
+string conversion in the frame size test.

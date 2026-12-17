@@ -733,7 +733,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
         fn open(bytes: usize) -> Open {
             Open {
-                container_id: "x".repeat(bytes).into(),
+                container_id: "x".repeat(bytes),
                 hostname: None,
                 max_frame_size: Default::default(),
                 channel_max: Default::default(),

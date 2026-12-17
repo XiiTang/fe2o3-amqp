@@ -29,11 +29,10 @@ tokio::task_local! {
     static SINKS: Vec<Arc<dyn Any + Send + Sync>>;
 }
 
+type AnswerObserver<T> = Arc<dyn Fn(&T) + Send + Sync>;
+
 /// A per-operation disposition for an untaken native answer of type `T`.
-pub struct CompletionSink<T>(
-    Arc<dyn Fn(T) + Send + Sync>,
-    Option<Arc<dyn Fn(&T) + Send + Sync>>,
-);
+pub struct CompletionSink<T>(Arc<dyn Fn(T) + Send + Sync>, Option<AnswerObserver<T>>);
 impl<T> Clone for CompletionSink<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone(), self.1.clone())
@@ -89,7 +88,7 @@ type Disposition<T> = Arc<Mutex<Option<Box<dyn FnOnce(T) + Send>>>>;
 pub(crate) struct Sender<T> {
     inner: oneshot::Sender<T>,
     disposition: Disposition<T>,
-    on_answer: Option<Arc<dyn Fn(&T) + Send + Sync>>,
+    on_answer: Option<AnswerObserver<T>>,
 }
 impl<T> fmt::Debug for Sender<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

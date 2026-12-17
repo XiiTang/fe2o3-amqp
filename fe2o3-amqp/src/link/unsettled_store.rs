@@ -134,6 +134,7 @@ impl<T> Store<T> {
         }
     }
 
+    #[cfg(any(test, feature = "acceptor"))]
     pub fn new(
         value: Option<UnsettledMap<T>>,
         limits: Option<UnsettledLimits>,

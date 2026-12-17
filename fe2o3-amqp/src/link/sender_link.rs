@@ -765,20 +765,8 @@ where
                         .set_state(&delivery_tag, Some(state.clone()))?;
                 }
 
-                send_disposition(
-                    writer,
-                    self.output_handle
-                        .as_ref()
-                        .ok_or(IllegalLinkStateError::IllegalState)?
-                        .id,
-                    delivery_id,
-                    None,
-                    settled,
-                    Some(state),
-                    batchable,
-                    &self.session_stop_reason,
-                )
-                .await
+                self.send_disposition(writer, delivery_id, None, settled, Some(state), batchable)
+                    .await
             })
             .await?
     }
@@ -821,18 +809,13 @@ where
                         (Some(first_id), None) => {
                             // Find discontinuity
                             if delivery_id - first_id > 1 {
-                                send_disposition(
+                                self.send_disposition(
                                     writer,
-                                    self.output_handle
-                                        .as_ref()
-                                        .ok_or(IllegalLinkStateError::IllegalState)?
-                                        .id,
                                     first_id,
                                     None,
                                     settled,
                                     Some(state.clone()),
                                     batchable,
-                                    &self.session_stop_reason,
                                 )
                                 .await?;
                             }
@@ -842,18 +825,13 @@ where
                         (Some(first_id), Some(last_id)) => {
                             // Find discontinuity
                             if delivery_id - last_id > 1 {
-                                send_disposition(
+                                self.send_disposition(
                                     writer,
-                                    self.output_handle
-                                        .as_ref()
-                                        .ok_or(IllegalLinkStateError::IllegalState)?
-                                        .id,
                                     first_id,
                                     Some(last_id),
                                     settled,
                                     Some(state.clone()),
                                     batchable,
-                                    &self.session_stop_reason,
                                 )
                                 .await?;
                             }
@@ -864,20 +842,8 @@ where
 
                 // if there is only one message to dispose
                 if let (Some(first_id), None) = (first, last) {
-                    send_disposition(
-                        writer,
-                        self.output_handle
-                            .as_ref()
-                            .ok_or(IllegalLinkStateError::IllegalState)?
-                            .id,
-                        first_id,
-                        None,
-                        settled,
-                        Some(state),
-                        batchable,
-                        &self.session_stop_reason,
-                    )
-                    .await?;
+                    self.send_disposition(writer, first_id, None, settled, Some(state), batchable)
+                        .await?;
                 }
                 Ok(())
             })
@@ -893,36 +859,40 @@ fn stopped(session_stop_reason: &OnceLock<SessionStopReason>) -> LinkStateError 
     }
 }
 
-#[inline]
-async fn send_disposition(
-    writer: &crate::session::transfer_queue::Sender,
-    attachment: crate::endpoint::AttachmentId,
-    first: DeliveryNumber,
-    last: Option<DeliveryNumber>,
-    settled: bool,
-    state: Option<DeliveryState>,
-    batchable: bool,
-    session_stop_reason: &OnceLock<SessionStopReason>,
-) -> Result<(), IllegalLinkStateError> {
-    let disposition = Disposition {
-        role: Role::Sender,
-        first,
-        last,
-        settled,
-        state,
-        batchable,
-    };
-    let frame = LinkFrame::Disposition(disposition, attachment);
-    writer
-        .send(frame)
-        .await
-        .map_err(|_| match session_stop_reason.get() {
-            Some(reason) => IllegalLinkStateError::SessionStopped(reason.clone()),
-            None => IllegalLinkStateError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-        })
-}
-
 impl<T> SenderLink<T> {
+    #[inline]
+    async fn send_disposition(
+        &self,
+        writer: &crate::session::transfer_queue::Sender,
+        first: DeliveryNumber,
+        last: Option<DeliveryNumber>,
+        settled: bool,
+        state: Option<DeliveryState>,
+        batchable: bool,
+    ) -> Result<(), IllegalLinkStateError> {
+        let attachment = self
+            .output_handle
+            .as_ref()
+            .ok_or(IllegalLinkStateError::IllegalState)?
+            .id;
+        let disposition = Disposition {
+            role: Role::Sender,
+            first,
+            last,
+            settled,
+            state,
+            batchable,
+        };
+        let frame = LinkFrame::Disposition(disposition, attachment);
+        writer
+            .send(frame)
+            .await
+            .map_err(|_| match self.session_stop_reason.get() {
+                Some(reason) => IllegalLinkStateError::SessionStopped(reason.clone()),
+                None => IllegalLinkStateError::IllegalState, // defensive: no stop reason recorded; failure is link-local
+            })
+    }
+
     /// Reconciles the local unsettled deliveries with the peer's map. The
     /// deliveries stay in the store: one that settles here is settled now,
     /// the rest wait there for their resume step.

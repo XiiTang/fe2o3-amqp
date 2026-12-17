@@ -272,7 +272,7 @@ where
         self
     }
 
-    /// Change the max_frame_size for the transport length delimited encoder
+    /// Set the decoder to the local maximum including the four-byte size field.
     pub fn set_decoder_max_frame_size(&mut self, max_frame_size: usize) -> &mut Self {
         let max_frame_size = std::cmp::max(MIN_MAX_FRAME_SIZE, max_frame_size);
         self.framed_read
@@ -286,7 +286,7 @@ where
         self.framed_write.encoder().max_frame_length()
     }
 
-    /// Change the max_frame_size for the transport length delimited decoder
+    /// Set the encoder from the peer maximum, reserving four bytes for the size field.
     pub fn set_encoder_max_frame_size(&mut self, max_frame_size: usize) -> &mut Self {
         let max_frame_size = std::cmp::max(MIN_MAX_FRAME_SIZE, max_frame_size);
         self.framed_write
@@ -579,7 +579,8 @@ where
                         };
                         // The length codec has consumed the four size bytes.
                         // Reject the channel before decoding or observing the body.
-                        if matches!(&src[..], [_, _, high, low, ..] if u16::from_be_bytes([*high, *low]) > *this.incoming_channel_max) {
+                        if matches!(&src[..], [_, _, high, low, ..] if u16::from_be_bytes([*high, *low]) > *this.incoming_channel_max)
+                        {
                             return Poll::Ready(Some(Err(Error::FramingError)));
                         }
                         let raw = this.observer.as_ref().map(|_| src.clone().freeze());
@@ -714,6 +715,18 @@ mod tests {
         protocol_header::ProtocolHeaderCodec,
         Transport,
     };
+
+    #[tokio::test]
+    async fn receive_and_send_limits_count_the_size_field_once() {
+        let (io, _peer) = tokio::io::duplex(512);
+        let mut transport = Transport::<_, Frame>::bind(io, 512, None);
+        transport
+            .set_decoder_max_frame_size(8192)
+            .set_encoder_max_frame_size(512);
+        let (write, read) = transport.into_framed_codec();
+        assert_eq!(read.decoder().max_frame_length(), 8192);
+        assert_eq!(write.encoder().max_frame_length(), 508);
+    }
 
     #[tokio::test]
     async fn outbound_controls_are_whole_frames_or_typed_refusals() {

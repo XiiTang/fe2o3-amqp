@@ -1697,3 +1697,9 @@ covered separately.
 After Open, reject channels above the advertised local maximum before the
 observer sees a frame. The engine sends a framing-error Close and retains the
 transport failure. A second Begin cannot replace a live channel binding.
+
+## Frame size setter documentation
+
+The decoder uses the local receive limit. The encoder reserves four bytes
+of the peer's limit for the size field. Correct the reversed descriptions
+and check both codec limits together.

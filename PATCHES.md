@@ -1710,3 +1710,10 @@ Compile the unsettled store convenience constructor for its test and
 acceptor callers. Name the answer observer type and use the sender link for
 the attachment and stop reason when sending a disposition. Remove a redundant
 string conversion in the frame size test.
+
+## Stop after a fatal channel error
+
+On a framing error the connection engine flushes a Close if still open and
+stops reading. This keeps a silent peer from delaying termination and prevents
+later frames from reaching the observer during cleanup. The incoming channel
+tests cover a trailing End on a live session and a previous local Close.

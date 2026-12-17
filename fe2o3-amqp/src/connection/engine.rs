@@ -553,9 +553,19 @@ where
     ) -> Result<Running, ConnectionInnerError> {
         match error {
             ConnectionInnerError::TransportError(transport::Error::FramingError) => {
-                let error =
-                    definitions::Error::new(definitions::ConnectionError::FramingError, None, None);
-                self.close_connection(Some(error)).await
+                // Framing is lost. Flush at most one Close and stop before
+                // another read can publish a frame or wait for a reply.
+                if matches!(self.connection.local_state(), ConnectionState::Opened) {
+                    let error = definitions::Error::new(
+                        definitions::ConnectionError::FramingError,
+                        None,
+                        None,
+                    );
+                    self.connection
+                        .send_close(&mut self.transport, Some(error))
+                        .await?;
+                }
+                Ok(Running::Stop)
             }
             ConnectionInnerError::TransportError(_) => Ok(Running::Stop),
             // The stream that ended while the connection was open gets the
@@ -835,6 +845,7 @@ mod incoming_tests {
         impl IncomingFrameObserver for Observer {
             fn incoming(&self, frame: Arc<IncomingFrame>) -> IncomingFrameAction {
                 assert_eq!(frame.channel, 0);
+                assert!(!matches!(frame.performative, Some(Performative::End(_))));
                 if matches!(frame.performative, Some(Performative::Transfer(_))) {
                     IncomingFrameAction::RefuseTransfer
                 } else {
@@ -915,7 +926,14 @@ mod incoming_tests {
                 session.recv().await.unwrap().body,
                 SessionFrameBody::Begin(_)
             ));
-            peer.send(Frame::new(1u16, body)).await.unwrap();
+            // Queue a valid End for the live session behind the fatal frame.
+            peer.feed(Frame::new(1u16, body)).await.unwrap();
+            peer.send(Frame::new(
+                0u16,
+                FrameBody::End(fe2o3_amqp_types::performatives::End { error: None }),
+            ))
+            .await
+            .unwrap();
             let FrameBody::Close(close) = peer.next().await.unwrap().unwrap().body else {
                 panic!("expected Close")
             };
@@ -923,15 +941,49 @@ mod incoming_tests {
                 close.error.unwrap().condition,
                 definitions::ConnectionError::FramingError.into()
             );
-            peer.send(Frame::new(0u16, FrameBody::Close(Close { error: None })))
-                .await
-                .unwrap();
+            // Keep the peer open without acknowledging Close.
             task.await.unwrap();
+            assert!(session.recv().await.is_none());
+            assert!(peer.next().await.is_none());
             assert!(matches!(
                 outcome.recv().await.unwrap(),
                 Err(Error::TransportError(transport::Error::FramingError))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn framing_failure_after_local_close_stops_without_a_second_close() {
+        let (io, peer_io) = tokio::io::duplex(4096);
+        let mut peer = Transport::<_, Frame>::bind(peer_io, 4096, None);
+        let (_control, controls) = mpsc::channel(1);
+        let (_out, outgoing) = mpsc::channel(1);
+        let mut engine = ConnectionEngine {
+            transport: Transport::bind(io, 4096, None),
+            connection: Connection::new(ConnectionState::Opened, test_open()),
+            control: controls,
+            outgoing_session_frames: outgoing,
+            heartbeat: HeartBeat::never(),
+            write_pending: false,
+            retired_allocations: Default::default(),
+        };
+        engine.transport.set_incoming_channel_max(0);
+        engine
+            .on_control(ConnectionControl::Close(None))
+            .await
+            .unwrap();
+        assert!(matches!(
+            peer.next().await.unwrap().unwrap().body,
+            FrameBody::Close(Close { error: None })
+        ));
+        let (task, mut outcome) = engine.spawn();
+        peer.send(Frame::new(1u16, FrameBody::Empty)).await.unwrap();
+        task.await.unwrap();
+        assert!(matches!(
+            outcome.recv().await.unwrap(),
+            Err(Error::TransportError(transport::Error::FramingError))
+        ));
+        assert!(peer.next().await.is_none());
     }
 
     #[tokio::test]

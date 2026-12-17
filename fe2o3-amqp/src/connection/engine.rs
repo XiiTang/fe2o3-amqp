@@ -230,6 +230,7 @@ where
         // update transport setting
         let local_max_frame_size = self.connection.local_open().max_frame_size.0 as usize;
         self.transport
+            .set_incoming_channel_max(self.connection.local_open().channel_max.0)
             .set_encoder_max_frame_size(remote_max_frame_size)
             .set_decoder_max_frame_size(local_max_frame_size);
 
@@ -551,6 +552,11 @@ where
         error: &ConnectionInnerError,
     ) -> Result<Running, ConnectionInnerError> {
         match error {
+            ConnectionInnerError::TransportError(transport::Error::FramingError) => {
+                let error =
+                    definitions::Error::new(definitions::ConnectionError::FramingError, None, None);
+                self.close_connection(Some(error)).await
+            }
             ConnectionInnerError::TransportError(_) => Ok(Running::Stop),
             // The stream that ended while the connection was open gets the
             // Close an illegal state does.
@@ -782,6 +788,149 @@ mod incoming_tests {
             offered_capabilities: None,
             desired_capabilities: None,
             properties: None,
+        }
+    }
+
+    fn begin_for(channel: u16) -> fe2o3_amqp_types::performatives::Begin {
+        fe2o3_amqp_types::performatives::Begin {
+            remote_channel: Some(channel),
+            next_outgoing_id: 0,
+            incoming_window: 8,
+            outgoing_window: 8,
+            handle_max: Default::default(),
+            offered_capabilities: None,
+            desired_capabilities: None,
+            properties: None,
+        }
+    }
+
+    #[test]
+    fn a_second_begin_cannot_redirect_a_live_channel() {
+        let mut connection = Connection::new(ConnectionState::Opened, test_open());
+        let (first, _rx) = mpsc::channel(1);
+        let (second, _ry) = mpsc::channel(1);
+        let a = connection.allocate_session(first.clone()).unwrap();
+        let b = connection.allocate_session(second).unwrap();
+        connection
+            .on_incoming_begin_inner(IncomingChannel(3), &begin_for(a.0))
+            .unwrap();
+        assert!(matches!(
+            connection.on_incoming_begin_inner(IncomingChannel(3), &begin_for(b.0)),
+            Err(ConnectionInnerError::IllegalState)
+        ));
+        assert!(connection
+            .session_tx_by_incoming_channel(IncomingChannel(3))
+            .unwrap()
+            .same_channel(&first));
+    }
+
+    #[tokio::test]
+    async fn incoming_channel_max_precedes_observation_and_routing() {
+        use crate::transport::observation::{
+            IncomingFrame, IncomingFrameAction, IncomingFrameObserver,
+        };
+        use fe2o3_amqp_types::performatives::{Flow, Performative, Transfer};
+        #[derive(Debug)]
+        struct Observer;
+        impl IncomingFrameObserver for Observer {
+            fn incoming(&self, frame: Arc<IncomingFrame>) -> IncomingFrameAction {
+                assert_eq!(frame.channel, 0);
+                if matches!(frame.performative, Some(Performative::Transfer(_))) {
+                    IncomingFrameAction::RefuseTransfer
+                } else {
+                    IncomingFrameAction::Forward
+                }
+            }
+        }
+        for body in [
+            FrameBody::Begin(begin_for(0)),
+            FrameBody::Flow(Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 8,
+                next_outgoing_id: 0,
+                outgoing_window: 8,
+                handle: None,
+                delivery_count: None,
+                link_credit: None,
+                available: None,
+                drain: false,
+                echo: false,
+                properties: None,
+            }),
+            FrameBody::Transfer {
+                performative: Transfer {
+                    handle: 0.into(),
+                    delivery_id: Some(0),
+                    delivery_tag: Some(vec![1].into()),
+                    message_format: Some(0),
+                    settled: None,
+                    more: false,
+                    rcv_settle_mode: None,
+                    state: None,
+                    resume: false,
+                    aborted: false,
+                    batchable: false,
+                },
+                payload: Default::default(),
+            },
+        ] {
+            let mut local = test_open();
+            local.channel_max = 0u16.into();
+            local.max_frame_size = 8192u32.into();
+            let mut remote = test_open();
+            remote.max_frame_size = 512u32.into();
+            let (io, peer_io) = tokio::io::duplex(4096);
+            let mut peer = Transport::<_, Frame>::bind(peer_io, 8192, None);
+            let (_control, controls) = mpsc::channel(1);
+            let (_out, outgoing) = mpsc::channel(1);
+            let mut engine = ConnectionEngine {
+                transport: Transport::bind(io, 512, None),
+                connection: Connection::new(ConnectionState::HeaderExchange, local),
+                control: controls,
+                outgoing_session_frames: outgoing,
+                heartbeat: HeartBeat::never(),
+                write_pending: false,
+                retired_allocations: Default::default(),
+            };
+            engine
+                .transport
+                .set_incoming_frame_observer(Some(Arc::new(Observer)));
+            peer.send(Frame::new(0u16, FrameBody::Open(remote)))
+                .await
+                .unwrap();
+            engine.open_inner().await.unwrap();
+            assert!(matches!(
+                peer.next().await.unwrap().unwrap().body,
+                FrameBody::Open(_)
+            ));
+            assert_eq!(engine.transport.encoder_max_frame_size(), 508);
+            let (tx, mut session) = mpsc::channel(1);
+            assert_eq!(engine.connection.allocate_session(tx).unwrap().0, 0);
+            let (task, mut outcome) = engine.spawn();
+            peer.send(Frame::new(0u16, FrameBody::Empty)).await.unwrap();
+            peer.send(Frame::new(0u16, FrameBody::Begin(begin_for(0))))
+                .await
+                .unwrap();
+            assert!(matches!(
+                session.recv().await.unwrap().body,
+                SessionFrameBody::Begin(_)
+            ));
+            peer.send(Frame::new(1u16, body)).await.unwrap();
+            let FrameBody::Close(close) = peer.next().await.unwrap().unwrap().body else {
+                panic!("expected Close")
+            };
+            assert_eq!(
+                close.error.unwrap().condition,
+                definitions::ConnectionError::FramingError.into()
+            );
+            peer.send(Frame::new(0u16, FrameBody::Close(Close { error: None })))
+                .await
+                .unwrap();
+            task.await.unwrap();
+            assert!(matches!(
+                outcome.recv().await.unwrap(),
+                Err(Error::TransportError(transport::Error::FramingError))
+            ));
         }
     }
 

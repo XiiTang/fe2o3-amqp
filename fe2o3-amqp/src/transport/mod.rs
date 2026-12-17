@@ -50,6 +50,7 @@ pin_project! {
         idle_timeout: Option<IdleTimeout>,
         // frame type
         ftype: PhantomData<Ftype>,
+        incoming_channel_max: u16,
         observer: Option<std::sync::Arc<dyn observation::IncomingFrameObserver>>,
     }
 }
@@ -120,6 +121,7 @@ where
             framed_read,
             idle_timeout,
             ftype: PhantomData,
+            incoming_channel_max: u16::MAX,
             observer: None,
         }
     }
@@ -263,6 +265,11 @@ where
         let transport = Transport::bind_to_framed_codec(framed_write, framed_read, idle_timeout);
 
         Ok(transport)
+    }
+
+    pub(crate) fn set_incoming_channel_max(&mut self, maximum: u16) -> &mut Self {
+        self.incoming_channel_max = maximum;
+        self
     }
 
     /// Change the max_frame_size for the transport length delimited encoder
@@ -570,7 +577,11 @@ where
                             Ok(b) => b,
                             Err(err) => return Poll::Ready(Some(Err(err.into()))),
                         };
-                        // tracing::debug!("raw bytes {:#x?}", &src[..]);
+                        // The length codec has consumed the four size bytes.
+                        // Reject the channel before decoding or observing the body.
+                        if matches!(&src[..], [_, _, high, low, ..] if u16::from_be_bytes([*high, *low]) > *this.incoming_channel_max) {
+                            return Poll::Ready(Some(Err(Error::FramingError)));
+                        }
                         let raw = this.observer.as_ref().map(|_| src.clone().freeze());
                         let mut decoder = amqp::FrameDecoder {};
                         let mut decoded = decoder.decode(&mut src).map_err(Into::into);

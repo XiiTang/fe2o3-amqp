@@ -1691,3 +1691,9 @@ handling specific to an interrupted Resume. The upstream protocol's ordinary
 Resume APIs and exact crossed closing exchange still have their original
 callers and regressions. Initial Attach refusal and bounded closing remain
 covered separately.
+
+## Incoming channel admission
+
+After Open, reject channels above the advertised local maximum before the
+observer sees a frame. The engine sends a framing-error Close and retains the
+transport failure. A second Begin cannot replace a live channel binding.

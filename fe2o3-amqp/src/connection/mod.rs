@@ -883,6 +883,9 @@ impl Connection {
             _ => return Err(ConnectionInnerError::IllegalState),
         }
 
+        if self.session_by_incoming_channel.contains_key(&channel) {
+            return Err(ConnectionInnerError::IllegalState);
+        }
         match begin.remote_channel {
             // This corresponds a locally initiated session
             Some(outgoing_channel) => {

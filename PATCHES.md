@@ -1744,3 +1744,9 @@ A queued overrun retains the first Transfer's receive-window slot until
 dequeue. The relay discards its continuation frames through completion or
 abort, even across a new grant. The relay test omits the continuation ID
 and tag and checks that the new credit remains available.
+
+The receiver reports Ignored progress on each over-credit frame so that
+Boundless retires the corresponding receipt before reading the next frame.
+Only the first frame returns TransferLimitExceeded. The driver wire test
+flow_echo_accounts_for_queued_transfers_before_dequeue follows an overrun
+with a successful delivery under fresh credit.

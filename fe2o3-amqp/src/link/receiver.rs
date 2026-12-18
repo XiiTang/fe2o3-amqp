@@ -149,7 +149,7 @@ pub enum ReceiverTransferEffect {
     },
     /// The peer aborted the delivery.
     Aborted,
-    /// The native recovery parser ignored an unknown resumed delivery.
+    /// The receiver ignored an unknown resume or a delivery beyond credit.
     Ignored {
         /// Whether the ignored delivery continues.
         more: bool,
@@ -392,10 +392,16 @@ impl Receiver {
                 .await
                 .ok_or_else(|| ReceiverDetachError::Receive(self.inner.stopped()))?;
             match frame {
-                LinkFrame::TransferLimitExceeded { .. } => {
+                LinkFrame::TransferLimitExceeded { first, more, .. } => {
+                    observer.transfer(ReceiverTransferProgress {
+                        effect: ReceiverTransferEffect::Ignored { more },
+                    });
+                    if !first {
+                        continue;
+                    }
                     return Err(ReceiverDetachError::Receive(
                         RecvError::TransferLimitExceeded,
-                    ))
+                    ));
                 }
                 LinkFrame::Transfer {
                     performative,
@@ -529,8 +535,14 @@ impl Receiver {
                 }
             };
             match frame {
-                LinkFrame::TransferLimitExceeded { .. } => {
-                    return Err(RecvError::TransferLimitExceeded)
+                LinkFrame::TransferLimitExceeded { first, more, .. } => {
+                    observer.transfer(ReceiverTransferProgress {
+                        effect: ReceiverTransferEffect::Ignored { more },
+                    });
+                    if !first {
+                        continue;
+                    }
+                    return Err(RecvError::TransferLimitExceeded);
                 }
                 LinkFrame::Transfer {
                     performative,
@@ -1666,7 +1678,16 @@ where
         }
         let frame = self.incoming.recv().await.ok_or_else(|| self.stopped())?;
         match frame {
-            LinkFrame::TransferLimitExceeded { .. } => Err(RecvError::TransferLimitExceeded.into()),
+            LinkFrame::TransferLimitExceeded { first, more, .. } => {
+                observer.transfer(ReceiverTransferProgress {
+                    effect: ReceiverTransferEffect::Ignored { more },
+                });
+                if first {
+                    Err(RecvError::TransferLimitExceeded.into())
+                } else {
+                    Ok(None)
+                }
+            }
             LinkFrame::Transfer {
                 performative,
                 payload,

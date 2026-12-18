@@ -19,6 +19,8 @@ pub(crate) type LinkIncomingItem = LinkFrame;
 // #[derive(Debug)]
 pub(crate) enum LinkFrame {
     TransferLimitExceeded {
+        first: bool,
+        more: bool,
         _window_slot: Option<crate::session::receive_window::Slot>,
     },
     Attach(Attach),

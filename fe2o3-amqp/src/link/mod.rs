@@ -1013,31 +1013,32 @@ impl LinkRelay<OutputAttachment> {
                 flow_state,
                 ..
             } => {
-                // A rejected delivery has no route or parser state. Its tail
-                // cannot become a new delivery after an intervening grant.
-                if *discarding {
-                    *discarding = transfer.more && !transfer.aborted;
-                    return Ok(None);
-                }
+                // The admission observer has reserved one receipt per frame.
+                // Relay every refusal in order, including the rejected tail.
                 let first = !*more;
-                if first
-                    && (transfer.delivery_id.is_none()
-                        || transfer.delivery_tag.is_none()
-                        || transfer.message_format.is_none())
-                {
-                    return Err(LinkRelayError::InvalidTransfer);
+                if !*discarding {
+                    if first
+                        && (transfer.delivery_id.is_none()
+                            || transfer.delivery_tag.is_none()
+                            || transfer.message_format.is_none())
+                    {
+                        return Err(LinkRelayError::InvalidTransfer);
+                    }
+                    if transfer.delivery_tag.as_ref().is_some_and(|tag| {
+                        tag.len() > 32
+                            || (!first
+                                && current_tag.as_ref().is_some_and(|current| current != tag))
+                    }) {
+                        return Err(LinkRelayError::InvalidTransfer);
+                    }
                 }
-                if transfer.delivery_tag.as_ref().is_some_and(|tag| {
-                    tag.len() > 32
-                        || (!first && current_tag.as_ref().is_some_and(|current| current != tag))
-                }) {
-                    return Err(LinkRelayError::InvalidTransfer);
-                }
-                // Order credit against Flow at the relay, even when the reader is paused.
-                if first && !transfer.resume && flow_state.consume(1).is_err() {
+                if *discarding || (first && !transfer.resume && flow_state.consume(1).is_err()) {
+                    let start = !*discarding;
                     *discarding = transfer.more && !transfer.aborted;
                     unsettled
                         .until_terminated(tx.send(LinkFrame::TransferLimitExceeded {
+                            first: start,
+                            more: *discarding,
                             _window_slot: window_slot,
                         }))
                         .await?
@@ -1468,7 +1469,19 @@ mod incoming_identity_tests {
                 assert!(matches!(rx.try_recv(), Ok(LinkFrame::Transfer { .. })));
                 assert!(matches!(
                     rx.try_recv(),
-                    Ok(LinkFrame::TransferLimitExceeded { .. })
+                    Ok(LinkFrame::TransferLimitExceeded {
+                        first: true,
+                        more: true,
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(LinkFrame::TransferLimitExceeded {
+                        first: false,
+                        more: false,
+                        ..
+                    })
                 ));
             }
         }

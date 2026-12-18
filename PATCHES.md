@@ -1695,7 +1695,7 @@ covered separately.
 ## Incoming channel admission
 
 After Open, reject channels above the advertised local maximum before the
-observer sees a frame. The engine sends a framing-error Close and retains the
+observer sees a frame. The engine attempts a framing-error Close and retains the
 transport failure. A second Begin cannot replace a live channel binding.
 
 ## Frame size setter documentation
@@ -1713,7 +1713,8 @@ string conversion in the frame size test.
 
 ## Stop after a fatal channel error
 
-On a framing error the connection engine flushes a Close if still open and
-stops reading. This keeps a silent peer from delaying termination and prevents
-later frames from reaching the observer during cleanup. The incoming channel
-tests cover a trailing End on a live session and a previous local Close.
+On a framing error the connection engine stops reading. When open with no
+pending output it polls one error Close once. It skips final sink shutdown
+so a blocked write or a silent peer cannot delay the original failure.
+The incoming channel tests cover a trailing End on a live session, a previous
+local Close and a full duplex with and without an outstanding flush.

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use fe2o3_amqp_types::definitions::{self, AmqpError};
 use fe2o3_amqp_types::performatives::Close;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
@@ -552,21 +552,6 @@ where
         error: &ConnectionInnerError,
     ) -> Result<Running, ConnectionInnerError> {
         match error {
-            ConnectionInnerError::TransportError(transport::Error::FramingError) => {
-                // Framing is lost. Flush at most one Close and stop before
-                // another read can publish a frame or wait for a reply.
-                if matches!(self.connection.local_state(), ConnectionState::Opened) {
-                    let error = definitions::Error::new(
-                        definitions::ConnectionError::FramingError,
-                        None,
-                        None,
-                    );
-                    self.connection
-                        .send_close(&mut self.transport, Some(error))
-                        .await?;
-                }
-                Ok(Running::Stop)
-            }
             ConnectionInnerError::TransportError(_) => Ok(Running::Stop),
             // The stream that ended while the connection was open gets the
             // Close an illegal state does.
@@ -742,14 +727,28 @@ where
             }
         }
 
-        // Clean Shutdown
-        //
-        // When the Receiver is dropped, it is possible for unprocessed messages to remain
-        // in the channel. Instead, it is usually desirable to perform a “clean” shutdown.
-        // To do this, the receiver first closes the channels, which will prevent any
-        // further messages to be sent into them.
-        let close = self.transport.close().await.map_err(Into::into);
-        let result = outcome.and(close).map_err(Into::into);
+        let result = match outcome {
+            Err(ConnectionInnerError::TransportError(transport::Error::FramingError)) => {
+                // A blocked flush must not hold the framing failure or the
+                // connection open. Try one Close and drop the sink as it is.
+                if !self.write_pending
+                    && matches!(self.connection.local_state(), ConnectionState::Opened)
+                {
+                    let error = definitions::Error::new(
+                        definitions::ConnectionError::FramingError,
+                        None,
+                        None,
+                    );
+                    let _ = self
+                        .connection
+                        .send_close(&mut self.transport, Some(error))
+                        .now_or_never();
+                }
+                outcome
+            }
+            _ => outcome.and(self.transport.close().await.map_err(Into::into)),
+        }
+        .map_err(Into::into);
 
         // Publish the stop reason before the channels are closed, so every
         // session that wakes on the channel closure sees it.
@@ -949,6 +948,48 @@ mod incoming_tests {
                 outcome.recv().await.unwrap(),
                 Err(Error::TransportError(transport::Error::FramingError))
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn framing_failure_drops_a_full_writer_without_flushing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for write_pending in [false, true] {
+            let (mut io, mut peer) = tokio::io::duplex(64);
+            io.write_all(&[0x55; 64]).await.unwrap();
+            let (_control, control) = mpsc::channel(1);
+            let (_out, outgoing_session_frames) = mpsc::channel(1);
+            let mut engine = ConnectionEngine {
+                transport: Transport::bind(io, 4096, None),
+                connection: Connection::new(ConnectionState::Opened, test_open()),
+                control,
+                outgoing_session_frames,
+                heartbeat: HeartBeat::never(),
+                write_pending,
+                retired_allocations: Default::default(),
+            };
+            engine.transport.set_incoming_channel_max(0);
+            if write_pending {
+                engine
+                    .transport
+                    .feed(Frame::new(0u16, FrameBody::Empty))
+                    .await
+                    .unwrap();
+            }
+            peer.write_all(&[0, 0, 0, 8, 2, 0, 0, 1]).await.unwrap();
+            let (tx, mut outcome) = EngineOutcome::channel();
+            engine
+                .event_loop(tx)
+                .now_or_never()
+                .expect("blocked on output");
+            assert!(matches!(
+                outcome.recv().await.unwrap(),
+                Err(Error::TransportError(transport::Error::FramingError))
+            ));
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [0x55; 64]);
         }
     }
 

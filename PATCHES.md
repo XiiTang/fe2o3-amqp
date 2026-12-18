@@ -1750,3 +1750,9 @@ Boundless retires the corresponding receipt before reading the next frame.
 Only the first frame returns TransferLimitExceeded. The driver wire test
 flow_echo_accounts_for_queued_transfers_before_dequeue follows an overrun
 with a successful delivery under fresh credit.
+
+Initialize receiver delivery counts at Attach relay before any subsequent
+Flow. Direct incoming Attach and resume paths initialize before registration.
+The consumer checks presence without resetting progress. Session test
+first_echo_precedes_attach_dequeue holds the Attach until after the echo.
+relay_recovers_payload_then_state_without_another_credit_or_delivery exercises both recovery paths through the relay and receiver.

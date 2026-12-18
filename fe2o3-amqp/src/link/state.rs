@@ -252,18 +252,6 @@ impl<R> LinkFlowState<R> {
         self.lock.read().initial_delivery_count
     }
 
-    pub fn initial_delivery_count_mut(&self, f: impl Fn(u32) -> u32) {
-        let mut guard = self.lock.write();
-        let new = f(guard.initial_delivery_count);
-        guard.initial_delivery_count = new;
-    }
-
-    pub fn delivery_count_mut(&self, f: impl Fn(u32) -> u32) {
-        let mut guard = self.lock.write();
-        let new = f(guard.delivery_count);
-        guard.delivery_count = new;
-    }
-
     /// This is async because it is protected behind an async RwLock
     pub fn properties(&self) -> Option<Fields> {
         self.lock.read().properties.clone()
@@ -271,6 +259,15 @@ impl<R> LinkFlowState<R> {
 }
 
 impl LinkFlowState<role::ReceiverMarker> {
+    pub(crate) fn initialize_count(&self, count: Option<u32>) {
+        // The Attach consumer diagnoses a missing count.
+        if let Some(count) = count {
+            let mut state = self.lock.write();
+            state.initial_delivery_count = count;
+            state.delivery_count = count;
+        }
+    }
+
     /// Consume one link credit if available. Returns an error if there is
     /// not enough link credit
     pub fn consume(&self, count: u32) -> Result<(), ReceiverTransferError> {

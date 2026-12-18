@@ -872,7 +872,13 @@ impl LinkRelay<OutputAttachment> {
     pub(crate) async fn send(&mut self, frame: LinkFrame) -> Result<(), LinkRelayError> {
         match self {
             LinkRelay::Sender { tx, .. } => tx.send(frame).await,
-            LinkRelay::Receiver { tx, .. } => tx.send(frame).await,
+            LinkRelay::Receiver { tx, flow_state, .. } => {
+                // A Flow may arrive before the consumer reads this Attach.
+                if let LinkFrame::Attach(attach) = &frame {
+                    flow_state.initialize_count(attach.initial_delivery_count);
+                }
+                tx.send(frame).await
+            }
         }
         .map_err(|_| LinkRelayError::UnattachedHandle)
     }

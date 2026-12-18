@@ -1346,6 +1346,62 @@ mod detached_attachment_tests {
     }
 
     #[tokio::test]
+    async fn first_echo_precedes_attach_dequeue() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut h = harness();
+            let (tx, mut inbox) = mpsc::channel(1);
+            let state = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                initial_delivery_count: 0,
+                delivery_count: 0,
+                link_credit: 0,
+                available: 0,
+                drain: false,
+                properties: None,
+            }));
+            let relay = LinkRelay::new_receiver(
+                tx,
+                state,
+                Arc::new(Store::new(None, None).unwrap()),
+                Default::default(),
+            );
+            h.engine
+                .session
+                .allocate_link("first".into(), Some(relay))
+                .unwrap();
+            let mut attach = remote_attach("first");
+            attach.role = fe2o3_amqp_types::definitions::Role::Sender;
+            attach.initial_delivery_count = Some(41);
+            h.engine
+                .on_incoming(SessionFrame::new(0u16, SessionFrameBody::Attach(attach)))
+                .await
+                .unwrap();
+            let (echo, _) = h
+                .engine
+                .session
+                .on_incoming_flow_inner(Flow {
+                    next_incoming_id: None,
+                    incoming_window: 8,
+                    next_outgoing_id: 0,
+                    outgoing_window: 8,
+                    handle: Some(0u32.into()),
+                    delivery_count: Some(41),
+                    link_credit: None,
+                    available: None,
+                    drain: false,
+                    echo: true,
+                    properties: None,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((echo.delivery_count, echo.link_credit), (Some(41), Some(0)));
+            assert!(matches!(inbox.try_recv(), Ok(LinkFrame::Attach(_))));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn observed_detach_replies_with_the_peer_flag_and_releases_the_original_name() {
         for closed in [false, true] {
             let mut h = harness();

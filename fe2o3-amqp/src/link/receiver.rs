@@ -2466,6 +2466,11 @@ impl ReceiverInner<ReceiverLink<Target>> {
         let unsettled = self.link.unsettled.clone();
         unsettled
             .until_terminated(async {
+                if let Some(attach) = &initial_remote_attach {
+                    self.link
+                        .flow_state
+                        .initialize_count(attach.initial_delivery_count);
+                }
                 self.reallocate_output_handle().await?;
 
                 let exchange = match initial_remote_attach.take() {
@@ -5548,6 +5553,65 @@ mod tests {
         assert!(guard
             .as_ref()
             .is_none_or(|map| !map.contains_key(&ignored_tag)));
+    }
+
+    #[tokio::test]
+    async fn relay_recovers_payload_then_state_without_another_credit_or_delivery() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (mut inner, _session, _output, tx) = make_receiver_inner_with_channels(4096);
+            inner.credit_mode = CreditMode::Manual;
+            inner.link.flow_state = make_flow_state(1);
+            let flow = inner.link.flow_state.clone();
+            seed_unsettled(&inner.link.unsettled, &[vec![1]]);
+            let mut relay = crate::link::LinkRelay::new_receiver(
+                tx,
+                flow.clone(),
+                inner.link.unsettled.clone(),
+                ReceiverSettleMode::First,
+            )
+            .with_output_handle(inner.link.output_handle.clone().unwrap());
+            let mut resumed = make_incoming_transfer(1, Some(vec![1]), false, false);
+            resumed.resume = true;
+            relay
+                .on_incoming_transfer(resumed.clone(), encoded_message_payload("payload"), None)
+                .await
+                .unwrap();
+            assert_eq!(inner.recv::<String>().await.unwrap().body(), "payload");
+            assert_eq!(flow.link_credit(), 1);
+            resumed.delivery_id = Some(2);
+            relay
+                .on_incoming_transfer(resumed, Payload::new(), None)
+                .await
+                .unwrap();
+            assert_eq!(flow.link_credit(), 1);
+            relay
+                .on_incoming_transfer(
+                    make_incoming_transfer(3, Some(vec![3]), false, true),
+                    encoded_message_payload("next"),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(inner.recv::<String>().await.unwrap().body(), "next");
+            assert_eq!(flow.link_credit(), 0);
+            assert_eq!(
+                inner
+                    .link
+                    .unsettled
+                    .read()
+                    .as_ref()
+                    .unwrap()
+                    .get(&DeliveryTag::from(vec![1]))
+                    .unwrap()
+                    .info
+                    .as_ref()
+                    .unwrap()
+                    .delivery_id(),
+                2
+            );
+        })
+        .await
+        .unwrap();
     }
 
     /// A resumed delivery present in the local unsettled map is delivered.

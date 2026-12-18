@@ -898,7 +898,7 @@ where
 
         // The delivery-count is initialized by the sender when a link endpoint is
         // created, and is incremented whenever a message is sent
-        let initial_delivery_count = remote_attach
+        remote_attach
             .initial_delivery_count
             .ok_or(ReceiverAttachError::InitialDeliveryCountIsNone)?;
 
@@ -921,13 +921,6 @@ where
 
         self.max_message_size =
             get_max_message_size(self.max_message_size, remote_attach.max_message_size);
-
-        self.flow_state
-            .as_ref()
-            .initial_delivery_count_mut(|_| initial_delivery_count);
-        self.flow_state
-            .as_ref()
-            .delivery_count_mut(|_| initial_delivery_count);
 
         if let Some(remote_properties) = remote_attach.properties {
             self.properties_mut(|local_properties| {

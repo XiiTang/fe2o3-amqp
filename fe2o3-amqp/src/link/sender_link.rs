@@ -1157,16 +1157,9 @@ where
             }
 
             SenderAttachError::IncomingTargetIsNone => {
-                // Just send detach immediately
-                let err = self
-                    .send_detach(writer, true, None)
+                super::refusal_condition(reader, self.unsettled.link_end())
                     .await
-                    .map(|_| attach_error)
-                    .unwrap_or(match self.session_stop_reason.get() {
-                        Some(reason) => SenderAttachError::SessionStopped(reason.clone()),
-                        None => SenderAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                    });
-                recv_detach(self, reader, err).await
+                    .map_or(attach_error, SenderAttachError::RemoteClosedWithError)
             }
 
             SenderAttachError::CoordinatorIsNotImplemented
@@ -1216,32 +1209,6 @@ where
             }
         }
         Err(_) => attach_error,
-    }
-}
-
-async fn recv_detach<T>(
-    link: &mut SenderLink<T>,
-    reader: &mut mpsc::Receiver<LinkFrame>,
-    err: SenderAttachError,
-) -> SenderAttachError
-where
-    T: Into<TargetArchetype>
-        + TryFrom<TargetArchetype>
-        + VerifyTargetArchetype
-        + Clone
-        + Send
-        + Sync,
-{
-    match reader.recv().await {
-        Some(LinkFrame::Detach(remote_detach, _)) => match link.on_detach_reply(remote_detach) {
-            Ok(_) => err,
-            Err(detach_error) => detach_error.try_into().unwrap_or(err),
-        },
-        Some(_) => SenderAttachError::NonAttachFrameReceived,
-        None => match link.session_stop_reason.get() {
-            Some(reason) => SenderAttachError::SessionStopped(reason.clone()),
-            None => SenderAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-        },
     }
 }
 

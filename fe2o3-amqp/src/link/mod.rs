@@ -257,10 +257,29 @@ pub enum LinkEnd {
         /// Whether the peer initiated the exchange.
         remote_initiated: bool,
     },
+    /// A matched null terminus, with the following Detach if received
+    /// before Session teardown.
+    AttachRefused(Option<Detach>),
     /// The Session retired the last route for the link.
     Session(SessionStopReason),
     /// A constructor lost its native route before finishing Attach.
     Abandoned,
+}
+
+// Transport 2.6.3: the refusing peer detaches first. The Session
+// acknowledges it and, for observed allocations, releases the inbox
+// only after recording the reply and returning the Store permit.
+async fn refusal_condition(
+    reader: &mut mpsc::Receiver<LinkFrame>,
+    observer: Option<&LinkEndObserver>,
+) -> Option<definitions::Error> {
+    match reader.recv().await {
+        Some(LinkFrame::Detach(detach, _)) => detach.error,
+        _ => match observer.and_then(LinkEndObserver::end) {
+            Some(LinkEnd::AttachRefused(Some(detach))) => detach.error.clone(),
+            _ => None,
+        },
+    }
 }
 
 /// An observation of one native link, including its CloseOnly continuation.
@@ -277,7 +296,6 @@ struct LinkEndObservation {
     select: Box<dyn Fn(&LinkEnd) + Send + Sync>,
     admit: Box<dyn Fn() -> bool + Send + Sync>,
     submit: Box<SubmitLinkControl>,
-    null_terminus: Box<dyn Fn() + Send + Sync>,
 }
 type SubmitLinkControl = dyn Fn(bool, &mut dyn FnMut()) -> bool + Send + Sync;
 
@@ -306,19 +324,16 @@ impl LinkEndObserver {
                 commit();
                 true
             },
-            || {},
             |_| {},
             report,
         )
     }
 
-    /// Report a matched Attach with a null authoritative terminus before forwarding it.
     /// Observe the selected peer Detach before reply backpressure or Store wake.
     /// Selection alone does not prove that the original attachment was retired.
     pub fn with_checkpoints(
         admit: impl Fn() -> bool + Send + Sync + 'static,
         submit: impl Fn(bool, &mut dyn FnMut()) -> bool + Send + Sync + 'static,
-        null_terminus: impl Fn() + Send + Sync + 'static,
         select: impl Fn(&LinkEnd) + Send + Sync + 'static,
         report: impl Fn(&LinkEnd) + Send + Sync + 'static,
     ) -> Self {
@@ -329,7 +344,6 @@ impl LinkEndObserver {
             select: Box::new(select),
             admit: Box::new(admit),
             submit: Box::new(submit),
-            null_terminus: Box::new(null_terminus),
         }))
     }
 
@@ -389,7 +403,8 @@ impl LinkRetirement {
                 None => LinkStateError::RemoteDetached,
             },
             LinkEnd::Session(reason) => LinkStateError::SessionStopped(reason.clone()),
-            LinkEnd::Abandoned => LinkStateError::IllegalState,
+            LinkEnd::AttachRefused(Some(detach)) => remote_close_error(detach),
+            LinkEnd::AttachRefused(None) | LinkEnd::Abandoned => LinkStateError::IllegalState,
         }
     }
 
@@ -875,18 +890,6 @@ impl LinkRelay<OutputAttachment> {
     }
 
     pub(crate) async fn send(&mut self, frame: LinkFrame) -> Result<(), LinkRelayError> {
-        // The Session has checked the input handle and taken this exact
-        // allocation. Its Attach consumer can lag behind a following Detach.
-        if let LinkFrame::Attach(attach) = &frame {
-            let observer = match self {
-                Self::Sender { unsettled, .. } if attach.target.is_none() => unsettled.link_end(),
-                Self::Receiver { unsettled, .. } if attach.source.is_none() => unsettled.link_end(),
-                _ => None,
-            };
-            if let Some(observer) = observer {
-                (observer.0.null_terminus)();
-            }
-        }
         match self {
             LinkRelay::Sender { tx, .. } => tx.send(frame).await,
             LinkRelay::Receiver { tx, flow_state, .. } => {
@@ -1359,6 +1362,18 @@ pub(crate) mod test_util {
                         at_attach();attached=true;
                         incoming.send(LinkFrame::Attach(peer_attach.clone())).await.unwrap();
                         if peer_attach.incomplete_unsettled {return detaches;}
+                        let refused = match peer_attach.role {
+                            fe2o3_amqp_types::definitions::Role::Sender => peer_attach.source.is_none(),
+                            fe2o3_amqp_types::definitions::Role::Receiver => peer_attach.target.is_none(),
+                        };
+                        if refused {
+                            incoming.send(LinkFrame::Detach(Detach {
+                                handle: peer_attach.handle.clone(),
+                                closed: false,
+                                error: at_close(),
+                            }, AttachmentId::allocate())).await.unwrap();
+                            return detaches;
+                        }
                     }
                     LinkFrame::Detach(detach,_)=>{
                         detaches+=1;

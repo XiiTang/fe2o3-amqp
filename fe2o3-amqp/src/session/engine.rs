@@ -1334,7 +1334,13 @@ mod detached_attachment_tests {
             snd_settle_mode: Default::default(),
             rcv_settle_mode: Default::default(),
             source: None,
-            target: None,
+            target: Some(Box::new(
+                fe2o3_amqp_types::messaging::TargetArchetype::Target(
+                    fe2o3_amqp_types::messaging::Target::builder()
+                        .address("test")
+                        .build(),
+                ),
+            )),
             unsettled: None,
             incomplete_unsettled: false,
             initial_delivery_count: None,
@@ -1547,25 +1553,64 @@ mod detached_attachment_tests {
     }
 
     #[tokio::test]
+    async fn refused_attach_retires_even_when_local_detach_was_already_sent() {
+        use crate::link::{LinkEnd, LinkEndObserver};
+        use fe2o3_amqp_types::definitions::{AmqpError, Error};
+        let exchange = async {
+            for closed in [false, true] {
+                for coded in [false, true] {
+                    let mut h = harness();
+                    let proof = LinkEndObserver::new(|_| {});
+                    let original = h.allocate_with_end("refused", Some(proof.clone()));
+                    let mut attach = remote_attach("refused");
+                    attach.target = None;
+                    h.engine
+                        .on_incoming(SessionFrame::new(0u16, SessionFrameBody::Attach(attach)))
+                        .await
+                        .unwrap();
+                    h.handle(LinkFrame::Detach(
+                        Detach {
+                            handle: original.handle.clone().into(),
+                            closed: true,
+                            error: None,
+                        },
+                        original.id,
+                    ))
+                    .await;
+                    assert!(
+                        matches!(h.written.try_recv().unwrap().body,SessionFrameBody::Detach(d) if d.closed)
+                    );
+                    let reply = Detach {
+                        handle: 0u32.into(),
+                        closed,
+                        error: coded.then(|| Error::new(AmqpError::NotFound, None, None)),
+                    };
+                    h.engine
+                        .on_incoming(SessionFrame::new(
+                            0u16,
+                            SessionFrameBody::Detach(reply.clone()),
+                        ))
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(proof.end(),Some(LinkEnd::AttachRefused(Some(d))) if d==&reply)
+                    );
+                    assert!(!h.engine.session.retiring_links.contains_key(&original.id));
+                    assert_eq!(h.allocate("refused").handle, original.handle);
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), exchange)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn occupied_handle_keeps_both_original_links_for_session_retirement() {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut h = harness();
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let observe = |name| {
-                let tx = tx.clone();
-                crate::link::LinkEndObserver::with_checkpoints(
-                    || true,
-                    |_, commit| {
-                        commit();
-                        true
-                    },
-                    move || tx.send(name).unwrap(),
-                    |_| {},
-                    |_| {},
-                )
-            };
-            let first = observe("installed");
-            let second = observe("candidate");
+            let first = crate::link::LinkEndObserver::new(|_| {});
+            let second = crate::link::LinkEndObserver::new(|_| {});
             let installed = h.allocate_with_end("installed", Some(first.clone()));
             h.allocate_with_end("candidate", Some(second.clone()));
             h.engine
@@ -1575,12 +1620,11 @@ mod detached_attachment_tests {
                 ))
                 .await
                 .unwrap();
+            let mut candidate = remote_attach("candidate");
+            candidate.target = None;
             let occupied = h
                 .engine
-                .on_incoming(SessionFrame::new(
-                    0u16,
-                    SessionFrameBody::Attach(remote_attach("candidate")),
-                ))
+                .on_incoming(SessionFrame::new(0u16, SessionFrameBody::Attach(candidate)))
                 .await
                 .unwrap_err();
             assert!(matches!(occupied, SessionInnerError::HandleInUse));
@@ -1592,8 +1636,6 @@ mod detached_attachment_tests {
                 h._link_inboxes[1].try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
             ));
-            assert_eq!(rx.try_recv().unwrap(), "installed");
-            assert!(rx.try_recv().is_err());
             drop(h);
             assert!(matches!(
                 first.end(),

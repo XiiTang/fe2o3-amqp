@@ -1757,6 +1757,10 @@ The consumer checks presence without resetting progress. Session test
 first_echo_precedes_attach_dequeue holds the Attach until after the echo.
 relay_recovers_payload_then_state_without_another_credit_or_delivery exercises both recovery paths through the relay and receiver.
 
-LinkEndObserver reports a null authoritative terminus after Session handle
-and role/name matching, before forwarding Attach. The occupied handle test
-checks that only the matched allocation receives this notification.
+For observed links the Session records a null authoritative terminus only
+after matching the allocation. The builder waits for the peer Detach.
+The Session replies closed, reports AttachRefused with the original Detach
+and returns the Store permit. Either closed flag ends a refused allocation,
+even if a local Detach crossed it. Session teardown without Detach keeps
+the refusal without a peer code. See Go AMQP 50f41d0 link.go:174–218
+and Qpid JMS d7e2cc3 AmqpConsumerBuilder.java:171–200.

@@ -772,16 +772,9 @@ where
             }
 
             ReceiverAttachError::IncomingSourceIsNone => {
-                // Just send detach immediately
-                let err = self
-                    .send_detach(writer, true, None)
+                super::refusal_condition(reader, self.unsettled.link_end())
                     .await
-                    .map(|_| attach_error)
-                    .unwrap_or(match self.session_stop_reason.get() {
-                        Some(reason) => ReceiverAttachError::SessionStopped(reason.clone()),
-                        None => ReceiverAttachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                    });
-                recv_detach(self, reader, err).await
+                    .map_or(attach_error, ReceiverAttachError::RemoteClosedWithError)
             }
 
             ReceiverAttachError::CoordinatorIsNotImplemented

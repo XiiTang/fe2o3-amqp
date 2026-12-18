@@ -448,6 +448,7 @@ pub struct Session {
 
 #[derive(Debug)]
 pub(crate) struct RetiringLink {
+    refused: bool,
     owner: crate::link::LinkRetirement,
     peer: Option<(crate::link::LinkEnd, LinkRelay<OutputAttachment>)>,
 }
@@ -457,6 +458,15 @@ impl RetiringLink {
         let (end, relay) = self
             .peer
             .map_or((fallback, None), |(end, relay)| (end, Some(relay)));
+        let end = if self.refused
+            && matches!(
+                end,
+                crate::link::LinkEnd::Session(_) | crate::link::LinkEnd::Abandoned
+            ) {
+            crate::link::LinkEnd::AttachRefused(None)
+        } else {
+            end
+        };
         self.owner.finish(end);
         drop(relay);
     }
@@ -933,6 +943,7 @@ impl endpoint::Session for Session {
             self.retiring_links.insert(
                 attachment.id,
                 RetiringLink {
+                    refused: false,
                     owner: retirement,
                     peer: None,
                 },
@@ -1043,6 +1054,13 @@ impl endpoint::Session for Session {
                     } = &mut relay
                     {
                         *receiver_settle_mode = attach.rcv_settle_mode.clone();
+                    }
+
+                    if let Some(link) = self.retiring_links.get_mut(&relay.attachment_id()) {
+                        link.refused = match &relay {
+                            LinkRelay::Sender { .. } => attach.target.is_none(),
+                            LinkRelay::Receiver { .. } => attach.source.is_none(),
+                        };
                     }
 
                     // The Session entry keeps its retirement duty if forwarding
@@ -1240,29 +1258,32 @@ impl endpoint::Session for Session {
 
                 if let Some(retiring) = self.retiring_links.get_mut(&output_handle.id) {
                     use crate::link::LinkEnd;
+                    // A refused Attach has no endpoint to resume. Both flags
+                    // complete it, even if local teardown already sent Detach.
+                    let refused = retiring.refused;
+                    let end = if refused {
+                        LinkEnd::AttachRefused(Some(detach.clone()))
+                    } else {
+                        LinkEnd::Detach {
+                            detach: detach.clone(),
+                            remote_initiated,
+                        }
+                    };
                     if remote_initiated {
                         // Keep the producer alive until the exact retirement
                         // is published, even if reply admission has to wait.
-                        let end = LinkEnd::Detach {
-                            detach: detach.clone(),
-                            remote_initiated: true,
-                        };
                         retiring.owner.select_peer(&end);
                         retiring.peer = Some((end, link));
                         return Ok(Some((
                             Detach {
                                 handle: output_handle.clone().into(),
-                                closed: detach.closed,
+                                closed: refused || detach.closed,
                                 error: None,
                             },
                             output_handle.id,
                         )));
                     }
-                    if detach.closed {
-                        let end = LinkEnd::Detach {
-                            detach: detach.clone(),
-                            remote_initiated: false,
-                        };
+                    if refused || detach.closed {
                         retiring.owner.observer().select(&end);
                         self.finish_link(output_handle.id, end);
                     }

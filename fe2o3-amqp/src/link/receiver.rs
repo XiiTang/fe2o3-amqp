@@ -3305,24 +3305,29 @@ mod tests {
                 attach.source = None;
             }
             let error = definitions::Error::new(definitions::AmqpError::NotFound, None, None);
-            let (result, _) = tokio::join!(
-                close_receiver_exact(&mut endpoint, false, || Ok::<_, std::io::Error>(
-                    CorrelationGuard(dropped.clone())
-                )),
-                drive_exact_end(
-                    control,
-                    outgoing,
-                    incoming,
-                    attach,
-                    || {
-                        assert!(!dropped.load(Ordering::Acquire));
-                    },
-                    || {
-                        assert!(!dropped.load(Ordering::Acquire));
-                        Some(error.clone())
-                    }
+            let exchange = async {
+                tokio::join!(
+                    close_receiver_exact(&mut endpoint, false, || Ok::<_, std::io::Error>(
+                        CorrelationGuard(dropped.clone())
+                    )),
+                    drive_exact_end(
+                        control,
+                        outgoing,
+                        incoming,
+                        attach,
+                        || {
+                            assert!(!dropped.load(Ordering::Acquire));
+                        },
+                        || {
+                            assert!(!dropped.load(Ordering::Acquire));
+                            Some(error.clone())
+                        }
+                    )
                 )
-            );
+            };
+            let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(10), exchange)
+                .await
+                .unwrap();
             if refusal {
                 assert!(
                     matches!(result,Err(LinkExchangeError::Attach(ReceiverAttachError::RemoteClosedWithError(actual))) if actual.condition==error.condition)

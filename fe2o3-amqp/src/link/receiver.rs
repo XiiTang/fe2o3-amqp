@@ -5719,6 +5719,35 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn missing_filter_closes_attached_link() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut inner, _session, mut out, tx) = make_receiver_inner_with_channels(4096);
+            let error = ReceiverAttachError::DesiredFilterNotSupported(
+                crate::link::DesiredFilterNotSupported {
+                    not_supported: vec!["key".into()],
+                },
+            );
+            let (result, ()) = tokio::join!(inner.handle_attach_error(error), async {
+                let LinkFrame::Detach(detach, _) = out.recv().await.unwrap() else {
+                    panic!()
+                };
+                assert!(detach.closed && detach.error.is_none());
+                tx.try_send(LinkFrame::Detach(
+                    detach,
+                    crate::endpoint::AttachmentId::allocate(),
+                ))
+                .unwrap();
+            });
+            assert!(matches!(
+                result,
+                ReceiverAttachError::DesiredFilterNotSupported(_)
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
     /// The minimal `Attach` a sender peer sends for this receiver link: it
     /// must carry a source and an initial delivery count so
     /// `on_incoming_attach` accepts it.

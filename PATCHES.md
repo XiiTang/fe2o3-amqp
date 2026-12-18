@@ -1838,3 +1838,11 @@ alternating_sections_keep_each_batch_and_footer,
 unsupported_message_format_precedes_prefix_and_body_decode and Boundless
 controller::received. Retire when upstream groups aliases, gates section
 decoding by format and lets the caller measure the whole decode.
+
+### Required filters
+
+Close an attached link whose Source omits a required filter or returns
+null. As in Azure/go-amqp 50f41d03bbae1fddb5425263f7cc004adee31024
+`link.go:229-240` for an unsuitable negotiated link, send a closing Detach
+without a protocol error. Retire when upstream closes the unusable link.
+Covered by missing_filter_closes_attached_link.

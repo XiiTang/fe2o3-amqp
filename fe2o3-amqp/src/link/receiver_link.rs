@@ -777,6 +777,15 @@ where
                     .map_or(attach_error, ReceiverAttachError::RemoteClosedWithError)
             }
 
+            ReceiverAttachError::DesiredFilterNotSupported(_) => {
+                // The peer opened a link but did not install the required filter.
+                // Close it without attributing a protocol error to the peer.
+                if self.send_detach(writer, true, None).await.is_ok() {
+                    return recv_detach(self, reader, attach_error).await;
+                }
+                attach_error
+            }
+
             ReceiverAttachError::CoordinatorIsNotImplemented
             | ReceiverAttachError::InitialDeliveryCountIsNone
             | ReceiverAttachError::SourceAddressIsNoneWhenDynamicIsTrue => {

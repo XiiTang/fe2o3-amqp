@@ -277,6 +277,7 @@ struct LinkEndObservation {
     select: Box<dyn Fn(&LinkEnd) + Send + Sync>,
     admit: Box<dyn Fn() -> bool + Send + Sync>,
     submit: Box<SubmitLinkControl>,
+    null_terminus: Box<dyn Fn() + Send + Sync>,
 }
 type SubmitLinkControl = dyn Fn(bool, &mut dyn FnMut()) -> bool + Send + Sync;
 
@@ -305,16 +306,19 @@ impl LinkEndObserver {
                 commit();
                 true
             },
+            || {},
             |_| {},
             report,
         )
     }
 
+    /// Report a matched Attach with a null authoritative terminus before forwarding it.
     /// Observe the selected peer Detach before reply backpressure or Store wake.
     /// Selection alone does not prove that the original attachment was retired.
     pub fn with_checkpoints(
         admit: impl Fn() -> bool + Send + Sync + 'static,
         submit: impl Fn(bool, &mut dyn FnMut()) -> bool + Send + Sync + 'static,
+        null_terminus: impl Fn() + Send + Sync + 'static,
         select: impl Fn(&LinkEnd) + Send + Sync + 'static,
         report: impl Fn(&LinkEnd) + Send + Sync + 'static,
     ) -> Self {
@@ -325,6 +329,7 @@ impl LinkEndObserver {
             select: Box::new(select),
             admit: Box::new(admit),
             submit: Box::new(submit),
+            null_terminus: Box::new(null_terminus),
         }))
     }
 
@@ -870,6 +875,18 @@ impl LinkRelay<OutputAttachment> {
     }
 
     pub(crate) async fn send(&mut self, frame: LinkFrame) -> Result<(), LinkRelayError> {
+        // The Session has checked the input handle and taken this exact
+        // allocation. Its Attach consumer can lag behind a following Detach.
+        if let LinkFrame::Attach(attach) = &frame {
+            let observer = match self {
+                Self::Sender { unsettled, .. } if attach.target.is_none() => unsettled.link_end(),
+                Self::Receiver { unsettled, .. } if attach.source.is_none() => unsettled.link_end(),
+                _ => None,
+            };
+            if let Some(observer) = observer {
+                (observer.0.null_terminus)();
+            }
+        }
         match self {
             LinkRelay::Sender { tx, .. } => tx.send(frame).await,
             LinkRelay::Receiver { tx, flow_state, .. } => {

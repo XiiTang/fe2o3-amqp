@@ -1548,44 +1548,64 @@ mod detached_attachment_tests {
 
     #[tokio::test]
     async fn occupied_handle_keeps_both_original_links_for_session_retirement() {
-        let mut h = harness();
-        let first = crate::link::LinkEndObserver::new(|_| {});
-        let second = crate::link::LinkEndObserver::new(|_| {});
-        let installed = h.allocate_with_end("installed", Some(first.clone()));
-        h.allocate_with_end("candidate", Some(second.clone()));
-        h.engine
-            .on_incoming(SessionFrame::new(
-                0u16,
-                SessionFrameBody::Attach(remote_attach("installed")),
-            ))
-            .await
-            .unwrap();
-        let occupied = h
-            .engine
-            .on_incoming(SessionFrame::new(
-                0u16,
-                SessionFrameBody::Attach(remote_attach("candidate")),
-            ))
-            .await
-            .unwrap_err();
-        assert!(matches!(occupied, SessionInnerError::HandleInUse));
-        assert_eq!(
-            h.engine.session.link_by_input_handle[&InputHandle(0)].attachment_id(),
-            installed.id
-        );
-        assert!(matches!(
-            h._link_inboxes[1].try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        drop(h);
-        assert!(matches!(
-            first.end(),
-            Some(crate::link::LinkEnd::Session(_))
-        ));
-        assert!(matches!(
-            second.end(),
-            Some(crate::link::LinkEnd::Session(_))
-        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut h = harness();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let observe = |name| {
+                let tx = tx.clone();
+                crate::link::LinkEndObserver::with_checkpoints(
+                    || true,
+                    |_, commit| {
+                        commit();
+                        true
+                    },
+                    move || tx.send(name).unwrap(),
+                    |_| {},
+                    |_| {},
+                )
+            };
+            let first = observe("installed");
+            let second = observe("candidate");
+            let installed = h.allocate_with_end("installed", Some(first.clone()));
+            h.allocate_with_end("candidate", Some(second.clone()));
+            h.engine
+                .on_incoming(SessionFrame::new(
+                    0u16,
+                    SessionFrameBody::Attach(remote_attach("installed")),
+                ))
+                .await
+                .unwrap();
+            let occupied = h
+                .engine
+                .on_incoming(SessionFrame::new(
+                    0u16,
+                    SessionFrameBody::Attach(remote_attach("candidate")),
+                ))
+                .await
+                .unwrap_err();
+            assert!(matches!(occupied, SessionInnerError::HandleInUse));
+            assert_eq!(
+                h.engine.session.link_by_input_handle[&InputHandle(0)].attachment_id(),
+                installed.id
+            );
+            assert!(matches!(
+                h._link_inboxes[1].try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(rx.try_recv().unwrap(), "installed");
+            assert!(rx.try_recv().is_err());
+            drop(h);
+            assert!(matches!(
+                first.end(),
+                Some(crate::link::LinkEnd::Session(_))
+            ));
+            assert!(matches!(
+                second.end(),
+                Some(crate::link::LinkEnd::Session(_))
+            ));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -1756,3 +1756,7 @@ Flow. Direct incoming Attach and resume paths initialize before registration.
 The consumer checks presence without resetting progress. Session test
 first_echo_precedes_attach_dequeue holds the Attach until after the echo.
 relay_recovers_payload_then_state_without_another_credit_or_delivery exercises both recovery paths through the relay and receiver.
+
+LinkEndObserver reports a null authoritative terminus after Session handle
+and role/name matching, before forwarding Attach. The occupied handle test
+checks that only the matched allocation receives this notification.

@@ -1764,3 +1764,37 @@ and returns the Store permit. Either closed flag ends a refused allocation,
 even if a local Detach crossed it. Session teardown without Detach keeps
 the refusal without a peer code. See Go AMQP 50f41d0 link.go:174–218
 and Qpid JMS d7e2cc3 AmqpConsumerBuilder.java:171–200.
+
+## Array constructors and message admission
+
+Boundless AMQP 1.0 uses serde_amqp for typed message input in
+`src/protocols/amqp1/{value,input}.rs` and receiver projection in
+`receiver.rs`. Through v0.18.4 (db963a09), upstream sizes strings by bytes
+but writes character counts in arrays, chooses compound widths per sibling,
+repeats descriptors and null codes, and keeps a single element code on the
+deserializer. Valid messages can fail or decode with a parent's type.
+Use one compound width plan for sizing and emission. Emit the descriptor
+and code once, and replay the complete constructor from the owning array
+before each element. Children then read ordinary constructors. A null
+constructor uses no payload. The empty generic array keeps its uint0 code.
+
+Proton C 478e6701ca8de2c08bf9c8cdef97a2bf397149c2,
+`c/src/core/encoder.c:270-276,326-345,363-377`, writes the first code,
+byte sizes and full compound widths. Its `c/src/core/decoder.c:483-518,534-570`
+keeps constructor and count on the container. ProtonJ2
+a6cef0fbb37fcb476ea177926ab4d2d7692c6f8c,
+`protonj2/src/main/java/org/apache/qpid/protonj2/codec/decoders/primitives/AbstractArrayTypeDecoder.java:126-171`,
+uses the selected decoder for the whole array. Serde replay also supports
+nested descriptions. See serde_amqp's array_tests and de::tests for
+independent wire vectors, both readers, empty arrays and count limits.
+
+The fork's pre-visit scan used to flatten its limits to upstream's
+InvalidValue. Keep incomplete and malformed input distinct during scanning
+and carry the local dimension and maximum through the existing prefix and
+message error paths to Boundless `amqp1/failure.rs`. Count nodes across
+sections in both scans. Check the typed collection cap before visiting,
+including zero-width arrays. Malformed counts still fail as syntax.
+The receiver's error dispatch and link teardown stay unchanged. Covered by
+admission::tests, admission_preserves_the_message_budget_across_sections
+and Boundless state_validation::codec. Retire when upstream supplies shared
+constructors and equivalent admission facts.

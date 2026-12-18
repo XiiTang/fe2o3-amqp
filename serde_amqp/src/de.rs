@@ -14,9 +14,7 @@ use crate::{
     descriptor::PeekDescriptor,
     error::Error,
     fixed_width::{DECIMAL128_WIDTH, DECIMAL32_WIDTH, DECIMAL64_WIDTH, UUID_WIDTH},
-    format::{
-        OFFSET_ARRAY32, OFFSET_ARRAY8, OFFSET_LIST32, OFFSET_LIST8, OFFSET_MAP32, OFFSET_MAP8,
-    },
+    format::{OFFSET_LIST32, OFFSET_LIST8, OFFSET_MAP32, OFFSET_MAP8},
     format_code::EncodingCodes,
     read::{IoReader, Read, SliceReader},
     util::{EnumType, NonNativeType, PeekTypeCode, SequenceType, StructEncoding},
@@ -64,34 +62,23 @@ pub fn from_slice<'de, T: de::Deserialize<'de>>(slice: &'de [u8]) -> Result<T, E
 /// A structure that deserializes AMQP1.0 binary encoded values into rust types
 #[derive(Debug)]
 pub struct Deserializer<R> {
-    reader: R,
+    reader: crate::read::ElementReader<R>,
     non_native_type: Option<NonNativeType>,
     seq_type: Option<SequenceType>,
     enum_type: EnumType,
     struct_encoding: StructEncoding,
-    elem_format_code: Option<EncodingCodes>,
 }
 
 impl<'de, R: Read<'de>> Deserializer<R> {
     /// Creates a new AMQP1.0 (crate)deserializer
     pub fn new(reader: R) -> Self {
         Self {
-            reader,
+            reader: crate::read::ElementReader::new(reader),
             non_native_type: None,
             seq_type: None,
             enum_type: Default::default(),
             struct_encoding: StructEncoding::None,
-            elem_format_code: None,
         }
-    }
-
-    fn consume_empty_array_constructor(&mut self, length: usize) -> Result<(), Error> {
-        // A zero-count array still has a complete element constructor. Read in
-        // bounded chunks and validate it without fabricating an element value.
-        let bytes = self.reader.read_bytes(length)?;
-        crate::admission::validate_array_constructor(&bytes)?;
-        self.elem_format_code = None;
-        Ok(())
     }
 
     fn read_format_code(&mut self) -> Option<Result<EncodingCodes, Error>> {
@@ -102,24 +89,13 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             .map(|code| code.and_then(|code| code.try_into()))
     }
 
-    fn get_elem_code_or_read_format_code(&mut self) -> Option<Result<EncodingCodes, Error>> {
-        match &self.elem_format_code {
-            Some(c) => Some(Ok(c.clone())),
-            None => self.read_format_code(),
-        }
+    fn peek_code(&mut self) -> Option<Result<u8, Error>> {
+        self.reader.peek().map(Ok)
     }
-
-    fn get_elem_code_or_peek_byte(&mut self) -> Option<Result<u8, Error>> {
-        match &self.elem_format_code {
-            Some(c) => Some(Ok(c.clone() as u8)),
-            None => self.reader.peek().map(Ok),
-        }
-    }
-
     #[inline]
     fn parse_bool(&mut self) -> Result<bool, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_bool"))??
         {
             EncodingCodes::Boolean => {
@@ -142,7 +118,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_i8(&mut self) -> Result<i8, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_i8"))??
         {
             EncodingCodes::Byte => {
@@ -160,7 +136,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_i16(&mut self) -> Result<i16, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_i16"))??
         {
             EncodingCodes::Short => self
@@ -175,7 +151,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_i32(&mut self) -> Result<i32, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_i32"))??
         {
             EncodingCodes::Int => self
@@ -194,7 +170,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_i64(&mut self) -> Result<i64, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_i64"))??
         {
             EncodingCodes::Long => self
@@ -213,7 +189,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_u8(&mut self) -> Result<u8, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_u8"))??
         {
             EncodingCodes::Ubyte => self
@@ -228,7 +204,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_u16(&mut self) -> Result<u16, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_u16"))??
         {
             EncodingCodes::Ushort => self
@@ -243,7 +219,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_u32(&mut self) -> Result<u32, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_u32"))??
         {
             EncodingCodes::Uint => self
@@ -263,7 +239,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_u64(&mut self) -> Result<u64, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_u64"))??
         {
             EncodingCodes::Ulong => {
@@ -285,7 +261,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_f32(&mut self) -> Result<f32, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_f32"))??
         {
             EncodingCodes::Float => {
@@ -299,7 +275,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_f64(&mut self) -> Result<f64, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_f64"))??
         {
             EncodingCodes::Double => {
@@ -313,7 +289,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_char(&mut self) -> Result<char, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_char"))??
         {
             EncodingCodes::Char => {
@@ -354,7 +330,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_string(&mut self) -> Result<String, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_string"))??
         {
             EncodingCodes::Str8 => self
@@ -370,7 +346,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_symbol(&mut self) -> Result<String, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_symbol"))??
         {
             EncodingCodes::Sym8 => self
@@ -386,7 +362,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_binary(&mut self) -> Result<Vec<u8>, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_byte_buf"))??
         {
             EncodingCodes::Vbin8 => {
@@ -411,7 +387,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_decimal"))??
         {
             EncodingCodes::Decimal32 => self
@@ -433,7 +409,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_uuid"))??
         {
             EncodingCodes::Uuid => self
@@ -446,7 +422,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_timestamp(&mut self) -> Result<i64, Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_timestamp"))??
         {
             EncodingCodes::Timestamp => {
@@ -460,7 +436,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     #[inline]
     fn parse_unit(&mut self) -> Result<(), Error> {
         match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("parse_unit"))??
         {
             EncodingCodes::Null => Ok(()),
@@ -564,7 +540,7 @@ where
     {
         // match self.reader.peek()?.try_into()? {
         match self
-            .get_elem_code_or_peek_byte()
+            .peek_code()
             .ok_or_else(|| Error::unexpected_eof(""))??
             .try_into()?
         {
@@ -737,7 +713,7 @@ where
         V: de::Visitor<'de>,
     {
         let len = match self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
         {
             EncodingCodes::Str8 | EncodingCodes::Sym8 => {
@@ -787,7 +763,7 @@ where
             }
             _ => {
                 let len = match self
-                    .get_elem_code_or_read_format_code()
+                    .read_format_code()
                     .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
                 {
                     EncodingCodes::Vbin8 => self
@@ -810,14 +786,14 @@ where
         V: de::Visitor<'de>,
     {
         match self
-            .get_elem_code_or_peek_byte()
+            .peek_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
             .try_into()?
         {
             EncodingCodes::Null => {
                 // consume the Null byte
                 let _ = self
-                    .get_elem_code_or_read_format_code()
+                    .read_format_code()
                     .ok_or_else(|| Error::unexpected_eof("Expecting len"))?;
                 visitor.visit_none()
             }
@@ -890,89 +866,46 @@ where
         V: de::Visitor<'de>,
     {
         let code = self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??;
         match code {
-            EncodingCodes::Array8 => {
-                // Read "header" bytes
-                let len = self
-                    .reader
-                    .next()?
-                    .ok_or_else(|| Error::unexpected_eof("Expecting len"))?
-                    as usize;
-                let count = self
-                    .reader
-                    .next()?
-                    .ok_or_else(|| Error::unexpected_eof("Expecting count"))?
-                    as usize;
-
-                // Reject counts that exceed the hard cap or the encoded body
-                // length. Without these checks an attacker could supply a
-                // unbounded count (in particular
-                // with zero-width element format codes such as null/true/
-                // false/uint0/ulong0) and force the visitor to iterate or
-                // allocate far beyond the frame size.
-                if count > MAX_ARRAY_COUNT {
-                    return Err(Error::InvalidValue);
+            EncodingCodes::Array8 | EncodingCodes::Array32 => {
+                let (len, count, width) = if matches!(code, EncodingCodes::Array8) {
+                    let [len, count] = self.reader.read_const_bytes()?;
+                    (len as usize, count as usize, 1)
+                } else {
+                    (
+                        u32::from_be_bytes(self.reader.read_const_bytes()?) as usize,
+                        u32::from_be_bytes(self.reader.read_const_bytes()?) as usize,
+                        4,
+                    )
+                };
+                crate::admission::check_count(count)?;
+                let size = checked_body_len(len, width)?;
+                // Bound lookahead by the compound and avoid buffering an entire
+                // streaming array just to read a one-byte constructor.
+                if size == 0 {
+                    return Err(Error::InvalidLength);
                 }
-
-                // If count is zero, jump to visitor
-                match count {
-                    0 => {
-                        self.consume_empty_array_constructor(
-                            len.checked_sub(1).ok_or(Error::InvalidValue)?,
-                        )?;
-                        visitor.visit_seq(ArrayAccess::new(self, 0, 0))
+                let mut look = 1usize;
+                let n = loop {
+                    let bytes = self.reader.peek_bytes(look)?.ok_or(Error::InvalidLength)?;
+                    match crate::admission::constructor_len(bytes) {
+                        Err(crate::admission::AdmissionError::Incomplete) if look < size => {
+                            look = look.saturating_mul(2).min(size)
+                        }
+                        result => break result?,
                     }
-                    _ => {
-                        let format_code = self
-                            .read_format_code()
-                            .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??;
-                        self.elem_format_code = Some(format_code);
-
-                        // Account for offset
-                        let len = checked_body_len(len, OFFSET_ARRAY8)?;
-                        // let buf = self.reader.read_bytes(len)?;
-
-                        visitor.visit_seq(ArrayAccess::new(self, len, count))
-                    }
+                };
+                let constructor = self.reader.read_bytes(n)?.into();
+                let mut access = ArrayAccess::new(self, size - n, count, constructor);
+                let value = visitor.visit_seq(&mut access)?;
+                if access.count != 0
+                    || access.de.reader.bytes_consumed() - access.start_pos != access.size
+                {
+                    return Err(Error::InvalidLength);
                 }
-            }
-            EncodingCodes::Array32 => {
-                // Read "header" bytes
-                let len_bytes = self.reader.read_const_bytes()?;
-                let len = u32::from_be_bytes(len_bytes) as usize;
-
-                let count_bytes = self.reader.read_const_bytes()?;
-                let count = u32::from_be_bytes(count_bytes) as usize;
-
-                // See `Array8` arm above: cap the count so that a malformed
-                // frame cannot trick the visitor into iterating 2^31 times.
-                if count > MAX_ARRAY_COUNT {
-                    return Err(Error::InvalidValue);
-                }
-
-                // If count is zero, jump to visitor
-                match count {
-                    0 => {
-                        self.consume_empty_array_constructor(
-                            len.checked_sub(4).ok_or(Error::InvalidValue)?,
-                        )?;
-                        visitor.visit_seq(ArrayAccess::new(self, 0, 0))
-                    }
-                    _ => {
-                        let format_code = self
-                            .read_format_code()
-                            .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??;
-                        self.elem_format_code = Some(format_code);
-
-                        // Account for offset
-                        let len = checked_body_len(len, OFFSET_ARRAY32)?;
-                        // let buf = self.reader.read_bytes(len)?;
-
-                        visitor.visit_seq(ArrayAccess::new(self, len, count))
-                    }
-                }
+                Ok(value)
             }
             EncodingCodes::List0 => {
                 let len = 0;
@@ -994,8 +927,6 @@ where
                 // Account for offset
                 let len = checked_body_len(len, OFFSET_LIST8)?;
 
-                // Make sure there is no other element format code
-                self.elem_format_code = None;
                 visitor.visit_seq(ListAccess::new(self, len, count))
             }
             EncodingCodes::List32 => {
@@ -1008,15 +939,11 @@ where
                 // code (>=1 byte), so a valid `list32` is implicitly bounded
                 // by frame size. We still cap `count` to keep allocation and
                 // iteration costs in check for unauthenticated frames.
-                if count > MAX_ARRAY_COUNT {
-                    return Err(Error::InvalidValue);
-                }
+                crate::admission::check_count(count)?;
 
                 // Account for offset
                 let len = checked_body_len(len, OFFSET_LIST32)?;
 
-                // Make sure there is no other element format code
-                self.elem_format_code = None;
                 visitor.visit_seq(ListAccess::new(self, len, count))
             }
             _ => Err(Error::InvalidFormatCode),
@@ -1029,7 +956,7 @@ where
     {
         // Tuple will always be deserialized as List
         let code = self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??;
 
         let (size, count) = match code {
@@ -1053,8 +980,6 @@ where
                 // Account for offset
                 let size = checked_body_len(size, OFFSET_LIST8)?;
 
-                // Make sure there is no other element format code
-                self.elem_format_code = None;
                 (size, count)
             }
             EncodingCodes::List32 => {
@@ -1066,8 +991,6 @@ where
                 // Account for offset
                 let size = checked_body_len(size, OFFSET_LIST32)?;
 
-                // Make sure there is no other element format code
-                self.elem_format_code = None;
                 (size, count)
             }
             _ => return Err(Error::InvalidFormatCode),
@@ -1085,7 +1008,7 @@ where
         V: de::Visitor<'de>,
     {
         let code = self
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??;
         let (size, count) = match code {
             EncodingCodes::Map8 => {
@@ -1115,9 +1038,7 @@ where
                 // Cap the count for the same reasons as in the array path:
                 // a `map32` whose count is larger than any plausible
                 // legitimate frame is treated as malformed.
-                if count > MAX_ARRAY_COUNT {
-                    return Err(Error::InvalidValue);
-                }
+                crate::admission::check_count(count)?;
 
                 // Account for offset
                 let size = checked_body_len(size, OFFSET_MAP32)?;
@@ -1155,7 +1076,7 @@ where
             visitor.visit_seq(DescribedAccess::list(self))
         } else {
             match self
-                .get_elem_code_or_peek_byte()
+                .peek_code()
                 .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
                 .try_into()?
             {
@@ -1188,7 +1109,7 @@ where
         } else {
             self.struct_encoding = StructEncoding::None;
             match self
-                .get_elem_code_or_peek_byte()
+                .peek_code()
                 .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
                 .try_into()?
             {
@@ -1235,7 +1156,7 @@ where
             // generic `newtype_variant` - List([u32, Value])
             // `tuple_variant` and `struct_variant` - List([u32, List([Value, *])])
             match self
-                .get_elem_code_or_peek_byte()
+                .peek_code()
                 .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
                 .try_into()?
             {
@@ -1302,7 +1223,7 @@ where
         match self.enum_type {
             EnumType::Value => {
                 let code = self
-                    .get_elem_code_or_peek_byte()
+                    .peek_code()
                     .ok_or_else(|| Error::unexpected_eof(""))??;
                 visitor.visit_u8(code)
             }
@@ -1320,20 +1241,20 @@ where
                 // Reset the enum type
                 self.enum_type = EnumType::None;
                 let code = self
-                    .get_elem_code_or_peek_byte()
+                    .peek_code()
                     .ok_or_else(|| Error::unexpected_eof(""))??;
                 visitor.visit_u8(code)
             }
             EnumType::Array => {
                 let code = self
-                    .get_elem_code_or_peek_byte()
+                    .peek_code()
                     .ok_or_else(|| Error::unexpected_eof(""))??;
                 visitor.visit_u8(code)
             }
             EnumType::None => {
                 // The following are the possible identifiers
                 let code = self
-                    .get_elem_code_or_peek_byte()
+                    .peek_code()
                     .ok_or_else(|| Error::unexpected_eof(""))??;
                 match code.try_into()? {
                     // If a struct is serialized as a map, then the fields are serialized as str
@@ -1376,45 +1297,30 @@ where
     }
 }
 
-/// Accessor for array type.
-///
-/// Holds the residual budget for an `array8`/`array32` body so iteration can
-/// be bounded both by element count and by bytes consumed. The pre-loop
-/// `count <= MAX_ARRAY_COUNT` check in
-/// [`Deserializer::deserialize_seq`] are the primary DoS defense; the
-/// per-element overrun check in [`Self::next_element_seed`] guards against
-/// drift between the encoded body length and what the element visitor
-/// actually reads.
+/// Array elements share their complete constructor, including descriptors.
 #[derive(Debug)]
 pub struct ArrayAccess<'a, R> {
     de: &'a mut Deserializer<R>,
-    /// Number of bytes the array body is allowed to span past `start_pos`.
-    /// For `array8`/`array32` bodies this is the size field with the
-    /// `OFFSET_ARRAY*` (count + element format code) header subtracted.
     size: usize,
-    /// Remaining elements to yield from `next_element_seed`.
     count: usize,
-    /// Snapshot of `Read::bytes_consumed` taken at construction time, i.e.
-    /// the offset of the first element body. Used as the anchor for the
-    /// `consumed > size` overrun check.
     start_pos: usize,
+    constructor: std::sync::Arc<[u8]>,
 }
-
 impl<'a, 'de, R: Read<'de>> ArrayAccess<'a, R> {
-    pub(crate) fn new(de: &'a mut Deserializer<R>, size: usize, count: usize) -> Self {
+    fn new(
+        de: &'a mut Deserializer<R>,
+        size: usize,
+        count: usize,
+        constructor: std::sync::Arc<[u8]>,
+    ) -> Self {
         let start_pos = de.reader.bytes_consumed();
         Self {
             de,
             size,
             count,
             start_pos,
+            constructor,
         }
-    }
-}
-
-impl<R> AsMut<Deserializer<R>> for ArrayAccess<'_, R> {
-    fn as_mut(&mut self) -> &mut Deserializer<R> {
-        self.de
     }
 }
 
@@ -1426,29 +1332,15 @@ impl<'de, R: Read<'de>> de::SeqAccess<'de> for ArrayAccess<'_, R> {
         T: de::DeserializeSeed<'de>,
     {
         match self.count {
-            0 => {
-                self.de.elem_format_code = None;
-                Ok(None)
-            }
+            0 => Ok(None),
             _ => {
                 self.count -= 1;
-                let result = seed.deserialize(self.as_mut())?;
-                // Defense in depth: bound iteration by bytes consumed, not
-                // just by `count`. The pre-loop
-                // `count <= MAX_ARRAY_COUNT` check already reject the known
-                // attack shape (oversized count with zero-width element
-                // codes). This second check fires if a future zero-width
-                // element type is added, or if a visitor's element decoder
-                // ever drifts past the advertised body length. Pure
-                // zero-width iteration consumes 0 bytes/element so this
-                // check stays quiet for the legitimate case.
-                let consumed = self
-                    .de
-                    .reader
-                    .bytes_consumed()
-                    .saturating_sub(self.start_pos);
-                if consumed > self.size {
-                    return Err(Error::InvalidValue);
+                self.de.reader.replay(self.constructor.clone());
+                let result = seed.deserialize(&mut *self.de)?;
+                if self.de.reader.pending()
+                    || self.de.reader.bytes_consumed() - self.start_pos > self.size
+                {
+                    return Err(Error::InvalidLength);
                 }
                 Ok(Some(result))
             }
@@ -1728,7 +1620,7 @@ impl<'a, 'de, R: Read<'de>> DescribedAccess<'a, R> {
         // consume the list headers if
         match self
             .as_mut()
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
         {
             EncodingCodes::List0 => Ok(0),
@@ -1760,7 +1652,7 @@ impl<'a, 'de, R: Read<'de>> DescribedAccess<'a, R> {
         // consume the list headers if
         match self
             .as_mut()
-            .get_elem_code_or_read_format_code()
+            .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??
         {
             EncodingCodes::Map8 => {
@@ -2147,7 +2039,7 @@ mod tests {
     {
         use crate::primitives::Array;
         let expected: Array<T> = Array::from(vec![]);
-        for constructor in [vec![0xa3], vec![0, 0x53, 0x77, 0xc0]] {
+        for constructor in [vec![0x40], vec![0xa3], vec![0, 0x53, 0x77, 0xc0]] {
             let mut bytes = vec![0xe0, (constructor.len() + 1) as u8, 0];
             bytes.extend_from_slice(&constructor);
             assert_eq_from_reader_vs_expected(&bytes, expected.clone());
@@ -2163,11 +2055,7 @@ mod tests {
             assert_eq!(Array::<T>::deserialize(&mut de).unwrap(), expected);
             assert_eq!(u32::deserialize(&mut de).unwrap(), 7);
         }
-        for bytes in [
-            &[0xe0, 1, 0][..],
-            &[0xe0, 2, 0, 0x40][..],
-            &[0xe0, 3, 0, 0xa3, 0x40][..],
-        ] {
+        for bytes in [&[0xe0, 1, 0][..], &[0xe0, 3, 0, 0xa3, 0x40][..]] {
             assert!(from_slice::<Array<T>>(bytes).is_err());
             assert!(from_reader::<Array<T>>(bytes).is_err());
         }
@@ -2739,10 +2627,21 @@ mod tests {
         let buf: &[u8] = &[0xf0, 0x00, 0x00, 0x00, 0x09, 0x7f, 0xff, 0xff, 0xff, 0xa3];
 
         let start = std::time::Instant::now();
-        let result: Result<Vec<i32>, _> = from_slice(buf);
+        // The original outer body is incomplete. At the typed reader the
+        // count alone suffices to stop iteration, before any payload read.
+        assert!(matches!(
+            from_slice::<Vec<i32>>(buf),
+            Err(Error::InvalidValue)
+        ));
+        let result: Result<Vec<i32>, _> = from_unadmitted_slice(buf);
         let elapsed = start.elapsed();
 
-        assert!(matches!(result, Err(Error::InvalidValue)));
+        assert!(matches!(
+            result,
+            Err(Error::Limit(crate::admission::Limit::Count(
+                super::MAX_ARRAY_COUNT
+            )))
+        ));
         // A regression here would loop ~2^31 times; a sound implementation
         // returns immediately. Allow generous slack for slow CI machines.
         assert!(
@@ -2753,19 +2652,13 @@ mod tests {
     }
 
     #[test]
-    fn array32_count_exceeding_len_is_rejected() {
-        use crate::error::Error;
-
-        // `array32` with a small count (10) of `null` (0x40) elements,
-        // but a body size that only covers the count + format code
-        // header (5 bytes). Without a `count <= len` check, each null
-        // iteration would consume zero bytes and the loop would still
-        // run 10 times against a 5-byte body — small here, but the same
-        // shape scales up to the DoS pattern.
-        let buf: &[u8] = &[0xf0, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x0a, 0x40];
-
-        let result: Result<Vec<()>, _> = from_slice(buf);
-        assert!(matches!(result, Err(Error::InvalidValue)));
+    fn null_arrays_have_no_element_payload() {
+        for buf in [
+            &[0xf0, 0, 0, 0, 5, 0, 0, 0, 10, 0x40][..],
+            &[0xe0, 2, 10, 0x40],
+        ] {
+            assert_eq_from_reader_vs_expected(buf, crate::primitives::Array::from(vec![(); 10]));
+        }
     }
 
     #[test]
@@ -2786,19 +2679,6 @@ mod tests {
 
         let result: Vec<u8> = from_slice(&buf).unwrap();
         assert_eq!(result.len(), COUNT);
-    }
-
-    #[test]
-    fn array8_with_oversized_count_is_rejected() {
-        use crate::error::Error;
-
-        // `array8` declaring 10 `null` elements with a body length of
-        // only 2 bytes (count + format code, no element bodies). Same
-        // shape as the array32 case but with single-byte fields.
-        let buf: &[u8] = &[0xe0, 0x02, 0x0a, 0x40];
-
-        let result: Result<Vec<()>, _> = from_slice(buf);
-        assert!(matches!(result, Err(Error::InvalidValue)));
     }
 
     // Regression tests for malformed compound-size fields. The wire-declared

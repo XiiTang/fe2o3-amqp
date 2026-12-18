@@ -7,7 +7,7 @@ pub enum AdmissionError {
     /// The encoded structure is invalid.
     Invalid,
     /// The materialization budget was exceeded.
-    Limit,
+    Limit(Limit),
 }
 impl std::fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16,10 +16,34 @@ impl std::fmt::Display for AdmissionError {
 }
 impl std::error::Error for AdmissionError {}
 impl From<AdmissionError> for crate::Error {
-    fn from(_: AdmissionError) -> Self {
-        Self::InvalidValue
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::Limit(limit) => Self::Limit(limit),
+            _ => Self::InvalidValue,
+        }
     }
 }
+/// The dimension and configured maximum that stopped decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// Nesting depth from the root.
+    Depth(usize),
+    /// Expanded nodes across the entire tree.
+    Nodes(usize),
+    /// Items in one list, map or array (a map pair counts twice).
+    Count(usize),
+}
+
+pub(crate) fn check_count(count: usize) -> Result<(), AdmissionError> {
+    if count > crate::de::MAX_ARRAY_COUNT {
+        Err(AdmissionError::Limit(Limit::Count(
+            crate::de::MAX_ARRAY_COUNT,
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 fn malformed() -> AdmissionError {
     AdmissionError::Invalid
 }
@@ -94,7 +118,7 @@ impl<'a> Scan<'a> {
     }
     fn constructor(&mut self, depth: usize) -> Result<(u8, usize), AdmissionError> {
         if depth > self.limits.depth {
-            return Err(AdmissionError::Limit);
+            return Err(AdmissionError::Limit(Limit::Depth(self.limits.depth)));
         }
         let code = self.number(1)? as u8;
         if code == 0 {
@@ -112,8 +136,11 @@ impl<'a> Scan<'a> {
     }
     fn payload(&mut self, code: u8, depth: usize) -> Result<(), AdmissionError> {
         self.nodes = self.nodes.checked_add(1).ok_or_else(malformed)?;
-        if depth > self.limits.depth || self.nodes > self.limits.nodes {
-            return Err(AdmissionError::Limit);
+        if depth > self.limits.depth {
+            return Err(AdmissionError::Limit(Limit::Depth(self.limits.depth)));
+        }
+        if self.nodes > self.limits.nodes {
+            return Err(AdmissionError::Limit(Limit::Nodes(self.limits.nodes)));
         }
         match code {
             0x40..=0x45 => {}
@@ -169,16 +196,16 @@ impl<'a> Scan<'a> {
                 // child is malformed, rather than a request for more wire bytes.
                 let validate_child = (|| -> Result<(), AdmissionError> {
                     let count = child.number(width)?;
-                    if count > self.limits.nodes.saturating_sub(child.nodes)
-                        || matches!(code, 0xc1 | 0xd1) && count % 2 != 0
-                    {
+                    if matches!(code, 0xc1 | 0xd1) && count % 2 != 0 {
                         return Err(malformed());
+                    }
+                    check_count(count)?;
+                    if count > self.limits.nodes.saturating_sub(child.nodes) {
+                        return Err(AdmissionError::Limit(Limit::Nodes(self.limits.nodes)));
                     }
                     if matches!(code, 0xe0 | 0xf0) {
                         let (element, element_depth) = child.constructor(depth + 1)?;
-                        if element == 0x40 {
-                            return Err(malformed());
-                        }
+
                         for _ in 0..count {
                             child.payload(element, element_depth)?;
                         }
@@ -207,16 +234,19 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// Validate an array element constructor without materializing a value.
-pub fn validate_array_constructor(bytes: &[u8]) -> Result<(), AdmissionError> {
+pub(crate) fn constructor_len(bytes: &[u8]) -> Result<usize, AdmissionError> {
     let mut scan = Scan::new(bytes);
-    let (code, _) = scan.constructor(0)?;
-    if code == 0x40 || !scan.remaining().is_empty() {
-        return Err(AdmissionError::Invalid);
+    scan.constructor(0)?;
+    Ok(bytes.len() - scan.remaining().len())
+}
+
+/// Validate one complete constructor, even for a zero-count array.
+pub fn validate_array_constructor(bytes: &[u8]) -> Result<(), AdmissionError> {
+    if constructor_len(bytes)? == bytes.len() {
+        Ok(())
+    } else {
+        Err(malformed())
     }
-    // Reject unknown format codes even though no elements follow.
-    crate::format_code::EncodingCodes::try_from(code).map_err(|_| AdmissionError::Invalid)?;
-    Ok(())
 }
 
 /// Validate one value and return its exact encoded length without consuming a following payload.
@@ -233,7 +263,7 @@ mod tests {
         for b in [
             vec![0xd0, 255, 255, 255, 255],
             vec![0xc1, 2, 1, 0x40],
-            vec![0xe0, 2, 5, 0x40],
+            vec![0xe0, 1, 0],
             vec![0xc0, 3, 1, 0x40, 0x40],
             vec![0xa3, 1, 255],
         ] {
@@ -251,7 +281,15 @@ mod tests {
             next.extend(b);
             b = next;
         }
-        assert!(Scan::new(&b).all().is_err());
+        assert_eq!(
+            Scan::new(&b).all(),
+            Err(AdmissionError::Limit(Limit::Depth(64)))
+        );
+        assert_eq!(Scan::new(&[0xe0, 2, 5, 0x40]).all(), Ok(()));
+        assert_eq!(
+            Scan::new(&[0xc1, 2, 1, 0x40]).all(),
+            Err(AdmissionError::Invalid)
+        );
         // Zero-width true values are legal; the node budget, not encoded byte length, bounds expansion.
         assert!(Scan::new(&[0xe0, 2, 10, 0x41]).all().is_ok());
         assert!(Scan::new(&[0xe0, 2, 0, 0x70]).all().is_ok());

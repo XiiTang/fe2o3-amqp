@@ -288,3 +288,6 @@ pub use value::{de::from_value, ser::to_value, Value};
 pub mod macros;
 #[cfg(feature = "derive")]
 pub use macros::{DeserializeComposite, SerializeComposite};
+
+#[cfg(test)]
+mod array_tests;

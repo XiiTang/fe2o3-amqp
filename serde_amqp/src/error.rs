@@ -20,6 +20,10 @@ pub enum Error {
     #[error("Invalid format code")]
     InvalidFormatCode,
 
+    /// Local materialization ceiling reached before typed decoding.
+    #[error("AMQP materialization limit: {0:?}")]
+    Limit(crate::admission::Limit),
+
     /// Invalid value
     #[error("Invalid value")]
     InvalidValue,

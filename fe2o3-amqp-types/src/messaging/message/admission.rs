@@ -1,5 +1,5 @@
 //! Message section grammar is checked before a codec can overwrite duplicate sections.
-use serde_amqp::admission::Scan;
+use serde_amqp::admission::{AdmissionError, Scan};
 use serde_amqp::Error;
 fn invalid() -> Error {
     Error::InvalidValue
@@ -76,18 +76,16 @@ fn descriptor(bytes: &[u8]) -> Result<(u64, &[u8]), Error> {
 /// Find the section and byte position of the received prefix. Section boundaries
 /// are parsed by encoded lengths, never by searching for descriptor-like payload bytes.
 pub fn prefix_position(bytes: &[u8]) -> Result<(u32, u64), Error> {
-    let mut offset = 0usize;
+    let mut scan = Scan::new(bytes);
     let mut number = 0u32;
-    while offset < bytes.len() {
-        match serde_amqp::admission::value_extent(&bytes[offset..]) {
-            Ok(length) => {
-                descriptor(&bytes[offset..offset + length])?;
-                offset += length;
+    while !scan.remaining().is_empty() {
+        let section = scan.remaining();
+        match scan.value(0) {
+            Ok(()) => {
+                descriptor(&section[..section.len() - scan.remaining().len()])?;
                 number = number.checked_add(1).ok_or_else(invalid)?;
             }
-            Err(serde_amqp::admission::AdmissionError::Incomplete) => {
-                return Ok((number, (bytes.len() - offset) as u64))
-            }
+            Err(AdmissionError::Incomplete) => return Ok((number, section.len() as u64)),
             Err(error) => return Err(error.into()),
         }
     }
@@ -96,21 +94,23 @@ pub fn prefix_position(bytes: &[u8]) -> Result<(u32, u64), Error> {
 /// Resolve an explicit resumption point into a retained prefix. Points beyond
 /// the retained bytes or outside their encoded section are rejected.
 pub fn prefix_offset(bytes: &[u8], number: u32, offset: u64) -> Result<usize, Error> {
-    let mut start = 0usize;
+    let mut scan = Scan::new(bytes);
     for _ in 0..number {
-        let length = serde_amqp::admission::value_extent(bytes.get(start..).ok_or_else(invalid)?)
-            .map_err(Error::from)?;
-        descriptor(&bytes[start..start + length])?;
-        start += length;
+        let section = scan.remaining();
+        scan.value(0)?;
+        descriptor(&section[..section.len() - scan.remaining().len()])?;
     }
+    let start = bytes.len() - scan.remaining().len();
     let offset = usize::try_from(offset).map_err(|_| invalid())?;
-    let rest = bytes.get(start..).ok_or_else(invalid)?;
-    if offset > rest.len() {
+    let available = scan.remaining().len();
+    if offset > available {
         return Err(invalid());
     }
-    if let Ok(length) = serde_amqp::admission::value_extent(rest) {
-        if offset > length {
-            return Err(invalid());
+    if offset != 0 {
+        match scan.value(0) {
+            Ok(()) if offset > available - scan.remaining().len() => return Err(invalid()),
+            Ok(()) | Err(AdmissionError::Incomplete) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     start.checked_add(offset).ok_or_else(invalid)
@@ -136,4 +136,29 @@ mod tests {
         assert!(prefix_offset(&bytes[..13], 1, 3).is_err());
         validate(&bytes).unwrap();
     }
+}
+
+#[test]
+fn admission_preserves_the_message_budget_across_sections() {
+    use serde_amqp::admission::Limit;
+    let mut section = vec![0, 0x53, 0x76, 0xd0, 0, 1, 0, 4, 0, 1, 0, 0];
+    section.extend([0x41; 65536]);
+    validate(&section).unwrap();
+    let bytes = section.repeat(2);
+    assert_eq!(
+        prefix_position(&bytes[..bytes.len() - 1]).unwrap(),
+        (1, section.len() as u64 - 1)
+    );
+    assert!(matches!(
+        validate(&bytes),
+        Err(Error::Limit(Limit::Nodes(131072)))
+    ));
+    assert!(matches!(
+        prefix_position(&bytes),
+        Err(Error::Limit(Limit::Nodes(131072)))
+    ));
+    assert!(matches!(
+        prefix_offset(&bytes, 2, 0),
+        Err(Error::Limit(Limit::Nodes(131072)))
+    ));
 }

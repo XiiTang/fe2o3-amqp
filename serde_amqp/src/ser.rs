@@ -14,7 +14,6 @@ use crate::{
         DESCRIPTOR, LAZY_VALUE, SYMBOL, SYMBOL_REF, TIMESTAMP, TRANSPARENT_VEC, UUID,
     },
     error::Error,
-    format::{OFFSET_LIST32, OFFSET_LIST8, OFFSET_MAP32, OFFSET_MAP8},
     format_code::EncodingCodes,
     serialized_size,
     util::{FieldRole, IsArrayElement, NonNativeType, SequenceType, StructEncoding},
@@ -478,7 +477,7 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
                 None => {
                     // A string represents a sequence of Unicode characters
                     // as defined by the Unicode V6.0.0 standard [UNICODE6].
-                    let l = v.chars().count();
+                    let l = v.len();
 
                     let code = [EncodingCodes::Str32 as u8];
                     let width: [u8; 4] = (l as u32).to_be_bytes();
@@ -502,7 +501,7 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
                 None => {
                     // A string represents a sequence of Unicode characters
                     // as defined by the Unicode V6.0.0 standard [UNICODE6].
-                    let l = v.chars().count();
+                    let l = v.len();
 
                     let width: [u8; 4] = (l as u32).to_be_bytes();
                     self.writer.write_all(&width)?;
@@ -594,6 +593,9 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
     // None is serialized as Bson::Null in BSON
     #[inline]
     fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        if !self.is_array_elem.constructor() {
+            return Ok(());
+        }
         let buf = [EncodingCodes::Null as u8];
         self.writer.write_all(&buf).map_err(Into::into)
     }
@@ -610,6 +612,9 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
     #[inline]
     fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
         // unit is serialized as Bson::Null in BSON
+        if !self.is_array_elem.constructor() {
+            return Ok(());
+        }
         let buf = [EncodingCodes::Null as u8];
         self.writer.write_all(&buf).map_err(Into::into)
     }
@@ -685,9 +690,12 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
         if name == DESCRIPTOR
         // || name == VALUE || name == AMQP_ERROR || name == CONNECTION_ERROR || name == SESSION_ERROR || name == LINK_ERROR
         {
-            let code = [EncodingCodes::DescribedType as u8];
-            self.writer.write_all(&code)?;
-            value.serialize(self)
+            if !self.is_array_elem.constructor() {
+                return Ok(());
+            }
+            self.writer
+                .write_all(&[EncodingCodes::DescribedType as u8])?;
+            value.serialize(&mut Serializer::new(&mut self.writer))
         } else {
             let mut state = self.serialize_map(Some(1))?;
             state.serialize_entry(&variant_index, value)?;
@@ -850,6 +858,7 @@ impl<'a, W: 'a> SeqSerializer<'a, W> {
     {
         if let SeqSerializerState::Init(len) = self.state {
             let total_len = match len {
+                Some(_) if matches!(self.se.seq_type, Some(SequenceType::Array)) => 0,
                 Some(len) => len * serialized_size(element)?,
                 None => 0,
             };
@@ -864,11 +873,6 @@ impl<'a, W: 'a> SeqSerializer<'a, W> {
     }
 }
 
-// This requires some hacking way of getting the constructor (EncodingCode)
-// for the type. Use TypeId?
-//
-// Serialize into a List
-// List requires knowing the total number of bytes after serialized
 impl<'a, W: Write + 'a> ser::SerializeSeq for SeqSerializer<'a, W> {
     type Ok = ();
     type Error = Error;
@@ -936,6 +940,32 @@ impl<'a, W: Write + 'a> ser::SerializeSeq for SeqSerializer<'a, W> {
     }
 }
 
+fn write_compound<W: Write>(
+    writer: &mut W,
+    count: usize,
+    buf: &[u8],
+    element: &IsArrayElement,
+    small: EncodingCodes,
+    large: EncodingCodes,
+) -> Result<(), Error> {
+    let width = element
+        .compound(buf.len(), count, matches!(small, EncodingCodes::List8))
+        .map_err(|_| Error::too_long())?;
+    if element.constructor() {
+        let code = match width {
+            0 => EncodingCodes::List0,
+            1 => small,
+            _ => large,
+        };
+        writer.write_all(&[code as u8])?;
+    }
+    let size = (buf.len() + width) as u32;
+    writer.write_all(&size.to_be_bytes()[4 - width..])?;
+    writer.write_all(&(count as u32).to_be_bytes()[4 - width..])?;
+    writer.write_all(buf)?;
+    Ok(())
+}
+
 fn write_array<'a, W: Write + 'a>(
     mut writer: W,
     num: usize,
@@ -950,35 +980,14 @@ fn write_array<'a, W: Write + 'a>(
     } else {
         buf
     };
-    let len = buf.len();
-
-    match len {
-        0..=U8_MAX_MINUS_1 if num <= u8::MAX as usize => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Array8 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the one byte taken by `num`
-            let len = len + 1; // not using const OFFSET because it includes format code
-            let len_num = [len as u8, num as u8];
-            writer.write_all(&len_num)?;
-        }
-        0..=U32_MAX_MINUS_4 if num <= u32::MAX as usize => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Array32 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the four bytes taken by `num`
-            let len = len + 4; // not using const OFFSET because it includes format code
-            let len = (len as u32).to_be_bytes();
-            let num = (num as u32).to_be_bytes();
-            writer.write_all(&len)?;
-            writer.write_all(&num)?;
-        }
-        _ => return Err(Error::too_long()),
-    }
-    writer.write_all(buf)?;
-    Ok(())
+    write_compound(
+        &mut writer,
+        num,
+        buf,
+        ext_is_array_elem,
+        EncodingCodes::Array8,
+        EncodingCodes::Array32,
+    )
 }
 
 fn write_transparent_vec<'a, W: Write + 'a>(mut writer: W, buf: &'a [u8]) -> Result<(), Error> {
@@ -1032,42 +1041,14 @@ fn write_list<'a, W: Write + 'a>(
     buf: &'a [u8],
     ext_is_array_elem: &IsArrayElement,
 ) -> Result<(), Error> {
-    let len = buf.len();
-
-    // if `len` < 255, `num` must be smaller than 255
-    match len {
-        0 => {
-            let code = [EncodingCodes::List0 as u8];
-            writer.write_all(&code)?;
-        }
-        // FIXME: whether `len` should be below 255-1
-        1..=U8_MAX_MINUS_1 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::List8 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the one byte taken by `num`
-            let len = len + OFFSET_LIST8;
-            let len_num = [len as u8, num as u8];
-            writer.write_all(&len_num)?;
-        }
-        // FIXME: whether `len` should be below u32::MAX - 4
-        U8_MAX..=U32_MAX_MINUS_4 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::List32 as u8];
-                writer.write_all(&code)?;
-            }
-            // Length including the four bytes taken by `num`
-            let len = len + OFFSET_LIST32;
-            let len: [u8; 4] = (len as u32).to_be_bytes();
-            let num: [u8; 4] = (num as u32).to_be_bytes();
-            writer.write_all(&len)?;
-            writer.write_all(&num)?;
-        }
-        _ => return Err(Error::too_long()),
-    }
-    writer.write_all(buf)?;
-    Ok(())
+    write_compound(
+        &mut writer,
+        num,
+        buf,
+        ext_is_array_elem,
+        EncodingCodes::List8,
+        EncodingCodes::List32,
+    )
 }
 
 #[derive(Debug)]
@@ -1273,37 +1254,14 @@ fn write_map<'a, W: Write + 'a>(
     buf: &'a [u8],
     ext_is_array_elem: &IsArrayElement,
 ) -> Result<(), Error> {
-    let len = buf.len();
-
-    match len {
-        // FIXME: Whether `len` should be 255 - 1
-        0..=U8_MAX_MINUS_1 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Map8 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the one byte taken by `num`
-            let len = len + OFFSET_MAP8;
-            let len_num = [len as u8, num as u8];
-            writer.write_all(&len_num)?;
-        }
-        // FIXME: whether `len` should be u32::MAX - 4
-        U8_MAX..=U32_MAX_MINUS_4 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Map32 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the four bytes taken by `num`
-            let len = len + OFFSET_MAP32;
-            let len = (len as u32).to_be_bytes();
-            let num = (num as u32).to_be_bytes();
-            writer.write_all(&len)?;
-            writer.write_all(&num)?;
-        }
-        _ => return Err(Error::too_long()),
-    }
-    writer.write_all(buf)?;
-    Ok(())
+    write_compound(
+        &mut writer,
+        num,
+        buf,
+        ext_is_array_elem,
+        EncodingCodes::Map8,
+        EncodingCodes::Map32,
+    )
 }
 
 /// Serializer for tuple struct types
@@ -1360,7 +1318,6 @@ impl<'a, W: Write + 'a> ser::SerializeTupleStruct for TupleStructSerializer<'a, 
                     StructEncoding::None => {
                         // serialize regualr tuple struct as a list like in tuple
                         let mut serializer = Serializer::new(&mut self.buf);
-                        serializer.is_array_elem = self.se.is_array_elem.clone();
                         value.serialize(&mut serializer)
                     }
                     StructEncoding::DescribedBasic => {
@@ -1388,7 +1345,7 @@ impl<'a, W: Write + 'a> ser::SerializeTupleStruct for TupleStructSerializer<'a, 
                     &mut self.se.writer,
                     self.count,
                     &self.buf,
-                    &IsArrayElement::False,
+                    &self.se.is_array_elem,
                 )
             }
             StructEncoding::DescribedBasic => {
@@ -1403,7 +1360,7 @@ impl<'a, W: Write + 'a> ser::SerializeTupleStruct for TupleStructSerializer<'a, 
                     &mut self.se.writer,
                     self.count,
                     &self.buf,
-                    &IsArrayElement::False,
+                    &self.se.is_array_elem,
                 )
             }
             StructEncoding::DescribedMap => {
@@ -1456,7 +1413,6 @@ impl<'a, W: Write + 'a> ser::SerializeStruct for StructSerializer<'a, W> {
                 StructEncoding::None => {
                     // normal struct will be serialized as a list
                     let mut serializer = Serializer::new(&mut self.buf);
-                    serializer.is_array_elem = self.se.is_array_elem.clone();
                     value.serialize(&mut serializer)
                 }
                 StructEncoding::DescribedBasic => value.serialize(self.as_mut()),

@@ -4,6 +4,8 @@ use std::io;
 
 use crate::{error::Error, format::Category, format_code::EncodingCodes};
 
+mod element;
+pub(crate) use element::ElementReader;
 mod ioread;
 pub use ioread::*;
 

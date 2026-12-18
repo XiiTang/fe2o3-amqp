@@ -50,7 +50,7 @@ fn expand_deserialize_on_datastruct(
     let evaluate_descriptor = quote! {
         match __descriptor {
             serde_amqp::descriptor::Descriptor::Name(__symbol) => {
-                if __symbol.into_inner() != #name {
+                if __symbol.as_ref() != #name {
                     return Err(serde_amqp::serde::de::Error::custom("Descriptor mismatch"))
                 }
             },

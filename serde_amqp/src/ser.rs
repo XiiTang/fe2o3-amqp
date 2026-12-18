@@ -1548,7 +1548,7 @@ mod test {
     use crate::{
         descriptor::Descriptor,
         format_code::EncodingCodes,
-        primitives::{Array, Dec128, Dec32, Dec64, Symbol, Timestamp, Uuid},
+        primitives::{Array, Dec128, Dec32, Dec64, Timestamp, Uuid},
     };
 
     use super::*;
@@ -2047,7 +2047,7 @@ mod test {
     #[test]
     fn test_serialize_descriptor_name() {
         // The descriptor name should just be serialized as a symbol
-        let descriptor = Descriptor::Name(Symbol::from("amqp"));
+        let descriptor = Descriptor::Name("amqp".into());
         let expected = vec![0x00, 0xa3, 0x04, 0x61, 0x6d, 0x71, 0x70];
         assert_eq_on_serialized_vs_expected(descriptor, &expected);
     }

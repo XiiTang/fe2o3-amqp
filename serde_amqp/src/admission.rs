@@ -204,7 +204,20 @@ impl<'a> Scan<'a> {
                         return Err(AdmissionError::Limit(Limit::Nodes(self.limits.nodes)));
                     }
                     if matches!(code, 0xe0 | 0xf0) {
+                        let before = child.nodes;
                         let (element, element_depth) = child.constructor(depth + 1)?;
+                        // The constructor scan already visited one descriptor
+                        // chain. Each logical element includes the whole chain.
+                        // Empty arrays still validate their wire constructor.
+                        let descriptors = child.nodes - before;
+                        let exhausted = AdmissionError::Limit(Limit::Nodes(self.limits.nodes));
+                        let extra = descriptors
+                            .checked_mul(count.saturating_sub(1))
+                            .ok_or(exhausted)?;
+                        child.nodes = child.nodes.checked_add(extra).ok_or(exhausted)?;
+                        if count > self.limits.nodes.saturating_sub(child.nodes) {
+                            return Err(exhausted);
+                        }
 
                         for _ in 0..count {
                             child.payload(element, element_depth)?;
@@ -258,6 +271,20 @@ pub fn value_extent(bytes: &[u8]) -> Result<usize, AdmissionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn array_counts_each_description_per_element() {
+        // Array plus three elements, each with two descriptors and a null.
+        let bytes = [0xe0, 8, 3, 0, 0x53, 1, 0, 0x53, 2, 0x40];
+        let scan = |nodes| Scan::with_limits(&bytes, Limits { depth: 4, nodes }).all();
+        assert_eq!(scan(10), Ok(()));
+        assert_eq!(scan(9), Err(AdmissionError::Limit(Limit::Nodes(9))));
+        assert_eq!(Scan::new(&[0xe0, 5, 0, 0, 0x53, 1, 0x40]).all(), Ok(()));
+        assert_eq!(
+            Scan::new(&[0xe0, 4, 0, 0, 0x53, 1]).all(),
+            Err(AdmissionError::Invalid)
+        );
+    }
+
     #[test]
     fn count_depth_unicode_and_lengths_are_checked_before_materialization() {
         for b in [

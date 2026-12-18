@@ -1798,3 +1798,29 @@ The receiver's error dispatch and link teardown stay unchanged. Covered by
 admission::tests, admission_preserves_the_message_budget_across_sections
 and Boundless state_validation::codec. Retire when upstream supplies shared
 constructors and equivalent admission facts.
+
+### Described array admission and storage
+
+For Boundless `src/protocols/amqp1/receiver.rs` and `value.rs`, count
+each descriptor in each logical array element before visiting payloads.
+The shared Scan serves both prefix and complete message admission.
+Keep the existing depth, count, zero-count validation and node-limit error
+paths. In a native Value array the first element supplies the descriptor
+chain. Decode subsequent payloads with the terminal code and clone the
+shared descriptor references. The named descriptor uses Arc<str> with
+symbol encoding, including in derived composites and Value conversion.
+This refines the replay above. Typed arrays with their own Serde visitors
+still read the full constructor. Delivery retention and projection keep
+their existing admission and refusal owners.
+
+Proton C 478e6701ca8de2c08bf9c8cdef97a2bf397149c2
+`c/src/core/decoder.c:483-498,554-565` stores the descriptor once and
+checks node capacity before visiting elements. ProtonJ2
+a6cef0fbb37fcb476ea177926ab4d2d7692c6f8c
+`protonj2/src/main/java/org/apache/qpid/protonj2/codec/decoders/UnknownDescribedTypeDecoder.java:80-103`
+shares the decoder's descriptor across individual described values.
+The fork's per-element wrappers still count toward the logical budget.
+Covered by array_counts_each_description_per_element and
+nested_array_descriptors_share_names_across_elements, and Boundless
+state_validation::codec and controller::received. Retire with the shared
+array constructor and admission patch when upstream provides these properties.

@@ -22,7 +22,7 @@ use crate::primitives::Symbol;
 // #[serde(untagged)]
 pub enum Descriptor {
     /// A name descriptor
-    Name(Symbol),
+    Name(std::sync::Arc<str>),
     /// A code descriptor
     Code(u64),
 }
@@ -40,9 +40,12 @@ impl Serialize for Descriptor {
         S: serde::Serializer,
     {
         match self {
-            Descriptor::Name(value) => {
-                serializer.serialize_newtype_variant(DESCRIPTOR, 0, "Name", value)
-            }
+            Descriptor::Name(value) => serializer.serialize_newtype_variant(
+                DESCRIPTOR,
+                0,
+                "Name",
+                &crate::primitives::SymbolRef(value),
+            ),
             Descriptor::Code(value) => {
                 serializer.serialize_newtype_variant(DESCRIPTOR, 1, "Code", value)
             }
@@ -109,8 +112,8 @@ impl<'de> de::Visitor<'de> for DescriptorVisitor {
         let (val, de) = data.variant()?;
         match val {
             Field::Name => {
-                let val = de.newtype_variant()?;
-                Ok(Descriptor::Name(val))
+                let val: Symbol = de.newtype_variant()?;
+                Ok(Descriptor::Name(val.into_inner().into()))
             }
             Field::Code => {
                 let val = de.newtype_variant()?;
@@ -238,7 +241,7 @@ mod tests {
     fn test_peek_descriptor_name() {
         use crate::ser::to_vec;
 
-        let descriptor = Descriptor::Name(Symbol::from("test:name"));
+        let descriptor = Descriptor::Name("test:name".into());
         let buf = to_vec(&descriptor).unwrap();
 
         let reader = SliceReader::new(&buf);

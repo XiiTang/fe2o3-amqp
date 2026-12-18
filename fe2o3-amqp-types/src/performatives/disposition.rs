@@ -173,7 +173,7 @@ mod tests {
                             };
                         match __descriptor {
                             serde_amqp::descriptor::Descriptor::Name(__symbol) => {
-                                if __symbol.into_inner() != "amqp:disposition:list" {
+                                if __symbol.as_ref() != "amqp:disposition:list" {
                                     return Err(serde_amqp::serde::de::Error::custom(
                                         "Descriptor mismatch",
                                     ));
@@ -239,7 +239,7 @@ mod tests {
                             };
                         match __descriptor {
                             serde_amqp::descriptor::Descriptor::Name(__symbol) => {
-                                if __symbol.into_inner() != "amqp:disposition:list" {
+                                if __symbol.as_ref() != "amqp:disposition:list" {
                                     return Err(serde_amqp::serde::de::Error::custom(
                                         "Descriptor mismatch",
                                     ));

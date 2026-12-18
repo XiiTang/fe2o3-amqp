@@ -116,7 +116,7 @@ impl<'de> serde_amqp::serde::de::Deserialize<'de> for SaslMechanisms {
                 };
                 match __descriptor {
                     serde_amqp::descriptor::Descriptor::Name(__symbol) => {
-                        if __symbol.into_inner() != "amqp:sasl-mechanisms:list" {
+                        if __symbol.as_ref() != "amqp:sasl-mechanisms:list" {
                             return Err(serde_amqp::serde::de::Error::custom(
                                 "Descriptor mismatch",
                             ));
@@ -157,7 +157,7 @@ impl<'de> serde_amqp::serde::de::Deserialize<'de> for SaslMechanisms {
                 };
                 match __descriptor {
                     serde_amqp::descriptor::Descriptor::Name(__symbol) => {
-                        if __symbol.into_inner() != "amqp:sasl-mechanisms:list" {
+                        if __symbol.as_ref() != "amqp:sasl-mechanisms:list" {
                             return Err(serde_amqp::serde::de::Error::custom(
                                 "Descriptor mismatch",
                             ));

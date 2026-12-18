@@ -521,6 +521,48 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             _ => Err(Error::InvalidFormatCode),
         }
     }
+    fn read_array<V: de::Visitor<'de>>(
+        &mut self,
+        code: EncodingCodes,
+        visitor: V,
+        share_descriptors: bool,
+    ) -> Result<V::Value, Error> {
+        let (len, count, width) = if matches!(code, EncodingCodes::Array8) {
+            let [len, count] = self.reader.read_const_bytes()?;
+            (len as usize, count as usize, 1)
+        } else {
+            (
+                u32::from_be_bytes(self.reader.read_const_bytes()?) as usize,
+                u32::from_be_bytes(self.reader.read_const_bytes()?) as usize,
+                4,
+            )
+        };
+        crate::admission::check_count(count)?;
+        let size = checked_body_len(len, width)?;
+        // Bound lookahead by the compound and avoid buffering an entire
+        // streaming array just to read a one-byte constructor.
+        if size == 0 {
+            return Err(Error::InvalidLength);
+        }
+        let mut look = 1usize;
+        let n = loop {
+            let bytes = self.reader.peek_bytes(look)?.ok_or(Error::InvalidLength)?;
+            match crate::admission::constructor_len(bytes) {
+                Err(crate::admission::AdmissionError::Incomplete) if look < size => {
+                    look = look.saturating_mul(2).min(size)
+                }
+                result => break result?,
+            }
+        };
+        let constructor = self.reader.read_bytes(n)?.into();
+        let mut access = ArrayAccess::new(self, size - n, count, constructor, share_descriptors);
+        let value = visitor.visit_seq(&mut access)?;
+        if access.count != 0 || access.de.reader.bytes_consumed() - access.start_pos != access.size
+        {
+            return Err(Error::InvalidLength);
+        }
+        Ok(value)
+    }
 }
 
 impl<'de, R> de::Deserializer<'de> for &mut Deserializer<R>
@@ -827,6 +869,13 @@ where
     where
         V: de::Visitor<'de>,
     {
+        if name == crate::__constants::VALUE_ARRAY {
+            let code = self.read_format_code().ok_or(Error::InvalidLength)??;
+            if !matches!(code, EncodingCodes::Array8 | EncodingCodes::Array32) {
+                return Err(Error::InvalidFormatCode);
+            }
+            return self.read_array(code, visitor, true);
+        }
         if name == SYMBOL {
             self.non_native_type = Some(NonNativeType::Symbol);
             // Leave symbol as visit_string because serde(untagged)
@@ -869,44 +918,7 @@ where
             .read_format_code()
             .ok_or_else(|| Error::unexpected_eof("Expecting format code"))??;
         match code {
-            EncodingCodes::Array8 | EncodingCodes::Array32 => {
-                let (len, count, width) = if matches!(code, EncodingCodes::Array8) {
-                    let [len, count] = self.reader.read_const_bytes()?;
-                    (len as usize, count as usize, 1)
-                } else {
-                    (
-                        u32::from_be_bytes(self.reader.read_const_bytes()?) as usize,
-                        u32::from_be_bytes(self.reader.read_const_bytes()?) as usize,
-                        4,
-                    )
-                };
-                crate::admission::check_count(count)?;
-                let size = checked_body_len(len, width)?;
-                // Bound lookahead by the compound and avoid buffering an entire
-                // streaming array just to read a one-byte constructor.
-                if size == 0 {
-                    return Err(Error::InvalidLength);
-                }
-                let mut look = 1usize;
-                let n = loop {
-                    let bytes = self.reader.peek_bytes(look)?.ok_or(Error::InvalidLength)?;
-                    match crate::admission::constructor_len(bytes) {
-                        Err(crate::admission::AdmissionError::Incomplete) if look < size => {
-                            look = look.saturating_mul(2).min(size)
-                        }
-                        result => break result?,
-                    }
-                };
-                let constructor = self.reader.read_bytes(n)?.into();
-                let mut access = ArrayAccess::new(self, size - n, count, constructor);
-                let value = visitor.visit_seq(&mut access)?;
-                if access.count != 0
-                    || access.de.reader.bytes_consumed() - access.start_pos != access.size
-                {
-                    return Err(Error::InvalidLength);
-                }
-                Ok(value)
-            }
+            EncodingCodes::Array8 | EncodingCodes::Array32 => self.read_array(code, visitor, false),
             EncodingCodes::List0 => {
                 let len = 0;
                 let count = 0;
@@ -1305,6 +1317,7 @@ pub struct ArrayAccess<'a, R> {
     count: usize,
     start_pos: usize,
     constructor: std::sync::Arc<[u8]>,
+    share_descriptors: bool,
 }
 impl<'a, 'de, R: Read<'de>> ArrayAccess<'a, R> {
     fn new(
@@ -1312,6 +1325,7 @@ impl<'a, 'de, R: Read<'de>> ArrayAccess<'a, R> {
         size: usize,
         count: usize,
         constructor: std::sync::Arc<[u8]>,
+        share_descriptors: bool,
     ) -> Self {
         let start_pos = de.reader.bytes_consumed();
         Self {
@@ -1320,6 +1334,7 @@ impl<'a, 'de, R: Read<'de>> ArrayAccess<'a, R> {
             count,
             start_pos,
             constructor,
+            share_descriptors,
         }
     }
 }
@@ -1336,6 +1351,12 @@ impl<'de, R: Read<'de>> de::SeqAccess<'de> for ArrayAccess<'_, R> {
             _ => {
                 self.count -= 1;
                 self.de.reader.replay(self.constructor.clone());
+                // ValueArray keeps the first element's descriptors. Replay
+                // only the payload type for its remaining elements.
+                if self.share_descriptors && self.constructor.len() > 1 {
+                    self.constructor =
+                        std::sync::Arc::from(&self.constructor[self.constructor.len() - 1..]);
+                }
                 let result = seed.deserialize(&mut *self.de)?;
                 if self.de.reader.pending()
                     || self.de.reader.bytes_consumed() - self.start_pos > self.size

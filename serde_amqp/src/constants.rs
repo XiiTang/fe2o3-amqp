@@ -29,3 +29,5 @@ pub(crate) const UUID: &str = "AMQP1.0_UUID";
 // This is not a type defined in the standard
 pub(crate) const TRANSPARENT_VEC: &str = "__TRANSPARENT_VEC";
 pub(crate) const LAZY_VALUE: &str = "__LAZY_VALUE";
+
+pub(crate) const VALUE_ARRAY: &str = "AMQP1.0_VALUE_ARRAY";

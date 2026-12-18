@@ -533,7 +533,9 @@ impl ser::SerializeTupleStruct for TupleStructSerializer<'_> {
                 self.field_role = FieldRole::Fields;
                 let value = value.serialize(self.as_mut())?;
                 match value {
-                    Value::Symbol(name) => self.descriptor = Some(Descriptor::Name(name)),
+                    Value::Symbol(name) => {
+                        self.descriptor = Some(Descriptor::Name(name.into_inner().into()))
+                    }
                     Value::Ulong(code) => self.descriptor = Some(Descriptor::Code(code)),
                     _ => return Err(Error::InvalidValue),
                 }
@@ -646,7 +648,9 @@ impl ser::SerializeStruct for StructSerializer<'_> {
         if key == DESCRIPTOR {
             let value = value.serialize(self.as_mut())?;
             match value {
-                Value::Symbol(name) => self.descriptor = Some(Descriptor::Name(name)),
+                Value::Symbol(name) => {
+                    self.descriptor = Some(Descriptor::Name(name.into_inner().into()))
+                }
                 Value::Ulong(code) => self.descriptor = Some(Descriptor::Code(code)),
                 _ => return Err(Error::InvalidValue),
             }

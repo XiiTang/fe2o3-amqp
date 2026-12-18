@@ -123,3 +123,45 @@ fn children_decode_their_own_constructors() {
         &[0xe0, 10, 2, 0, 0x53, 2, 0, 0x53, 3, 0x50, 1, 2],
     );
 }
+
+#[test]
+fn nested_array_descriptors_share_names_across_elements() {
+    let mut bytes = vec![0xe0, 14, 4, 0, 0xa3, 3];
+    bytes.extend(b"one");
+    bytes.extend([0, 0xa3, 3]);
+    bytes.extend(b"two");
+    bytes.push(0x40);
+    for decoded in [
+        from_slice::<Value>(&bytes).unwrap(),
+        from_reader::<Value>(&bytes[..]).unwrap(),
+    ] {
+        assert_eq!(to_vec(&decoded).unwrap(), bytes);
+        let Value::Array(values) = decoded else {
+            panic!()
+        };
+        assert_eq!(values.len(), 4);
+        let names = |v: &Value| {
+            let mut v = v;
+            let mut names = Vec::new();
+            while let Value::Described(d) = v {
+                let Descriptor::Name(name) = &d.descriptor else {
+                    panic!()
+                };
+                names.push(name.clone());
+                v = &d.value;
+            }
+            assert_eq!(v, &Value::Null);
+            names
+        };
+        let first = names(&values[0]);
+        assert_eq!(first.len(), 2);
+        for v in &values[1..] {
+            let other = names(v);
+            assert_eq!(first, other);
+            assert!(first
+                .iter()
+                .zip(&other)
+                .all(|(a, b)| std::sync::Arc::ptr_eq(a, b)));
+        }
+    }
+}

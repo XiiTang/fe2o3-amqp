@@ -301,7 +301,7 @@ impl<'de> de::Visitor<'de> for ValueVisitor {
                 Ok(Value::Map(val))
             }
             ValueType::Array => {
-                let val = de.newtype_variant()?;
+                let ValueArray(val) = de.newtype_variant()?;
                 Ok(Value::Array(val))
             }
         }
@@ -491,6 +491,47 @@ impl<'de> de::Visitor<'de> for ValueVisitor {
             map.insert(key, val);
         }
         Ok(Value::Map(map))
+    }
+}
+
+// The native array reader passes the first element with its complete
+// constructor, followed by payloads. Descriptors belong to the array.
+struct ValueArray(crate::primitives::Array<Value>);
+impl<'de> de::Deserialize<'de> for ValueArray {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_newtype_struct(crate::__constants::VALUE_ARRAY, ValueArrayVisitor)
+    }
+}
+struct ValueArrayVisitor;
+impl<'de> de::Visitor<'de> for ValueArrayVisitor {
+    type Value = ValueArray;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("AMQP value array")
+    }
+    fn visit_newtype_struct<D: de::Deserializer<'de>>(self, de: D) -> Result<ValueArray, D::Error> {
+        de::Deserialize::deserialize(de).map(ValueArray)
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<ValueArray, A::Error> {
+        let mut values = Vec::new();
+        let mut descriptors = Vec::new();
+        if let Some(first) = seq.next_element::<Value>()? {
+            let mut current = &first;
+            while let Value::Described(d) = current {
+                descriptors.push(d.descriptor.clone());
+                current = &d.value;
+            }
+            values.push(first);
+        }
+        while let Some(mut value) = seq.next_element::<Value>()? {
+            for descriptor in descriptors.iter().rev() {
+                value = Value::Described(Box::new(crate::described::Described {
+                    descriptor: descriptor.clone(),
+                    value,
+                }));
+            }
+            values.push(value);
+        }
+        Ok(ValueArray(values.into()))
     }
 }
 

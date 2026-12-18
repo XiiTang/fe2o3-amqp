@@ -36,7 +36,7 @@ fn expand_serialize_on_datastruct(
         Some(code) => quote!(serde_amqp::descriptor::Descriptor::Code(#code)),
         None => {
             let name = &amqp_attr.name[..];
-            quote!(serde_amqp::descriptor::Descriptor::Name(serde_amqp::primitives::Symbol::from(#name)))
+            quote!(serde_amqp::descriptor::Descriptor::Name(#name.into()))
         }
     };
 

@@ -68,7 +68,7 @@ impl Display for Value {
 /// numeric code, mirroring how a `Symbol` value is displayed.
 fn write_descriptor(f: &mut Formatter<'_>, descriptor: &Descriptor) -> fmt::Result {
     match descriptor {
-        Descriptor::Name(symbol) => write!(f, ":{}", symbol.0),
+        Descriptor::Name(symbol) => write!(f, ":{}", symbol),
         Descriptor::Code(code) => write!(f, "0x{:x}", code),
     }
 }
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(code.to_string(), "0x83 -> [1, null]");
 
         let name = Value::Described(Box::new(Described {
-            descriptor: Descriptor::Name(Symbol::from("example:type")),
+            descriptor: Descriptor::Name("example:type".into()),
             value: Value::Int(7),
         }));
         assert_eq!(name.to_string(), ":example:type -> 7");

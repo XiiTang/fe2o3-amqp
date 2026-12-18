@@ -1,5 +1,7 @@
 // Public constants that are also used in derive macros
 #[doc(hidden)]
+pub const MESSAGE_SECTIONS: &str = "AMQP1.0_MESSAGE_SECTIONS";
+#[doc(hidden)]
 pub const DESCRIBED_BASIC: &str = "AMQP1.0_DESCRIBED_BASIC";
 #[doc(hidden)]
 pub const DESCRIBED_LIST: &str = "AMQP1.0_DESCRIBED_LIST";

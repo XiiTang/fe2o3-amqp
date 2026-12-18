@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use fe2o3_amqp_types::{
     definitions::{DeliveryNumber, DeliveryTag, Error, Fields, MessageFormat, ReceiverSettleMode},
-    messaging::{DeliveryState, FromBody},
+    messaging::{message::DecodeIntoMessage, DeliveryState},
     performatives::{Attach, Detach, Transfer},
 };
 use futures_util::Future;
@@ -247,7 +247,7 @@ pub(crate) trait ReceiverLink: Link + LinkExt {
         section_offset: u64,
     ) -> Result<Delivery<T>, Self::TransferError>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         P: AsByteIterator + Send;
 
     async fn dispose(

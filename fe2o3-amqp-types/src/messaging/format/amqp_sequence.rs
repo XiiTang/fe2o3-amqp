@@ -155,6 +155,10 @@ where
     fn from_body(deserializable: Self::Body) -> Self {
         deserializable
     }
+    fn append_batch(&mut self, next: Self) -> bool {
+        self.extend(next);
+        true
+    }
 }
 
 impl<T> FromEmptyBody for Batch<AmqpSequence<T>> {}

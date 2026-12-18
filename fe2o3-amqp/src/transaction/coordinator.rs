@@ -244,7 +244,7 @@ impl TxnCoordinator {
                 let _ = self.inner.close_with_error(Some(error)).await;
                 Running::Stop
             }
-            RecvError::InvalidMessageEncoding(_)
+            RecvError::UnsupportedMessageFormat(_) | RecvError::InvalidMessageEncoding(_)
             | RecvError::DeliveryIdIsNone
             | RecvError::DeliveryTagIsNone
             | RecvError::MessageDecode(_)

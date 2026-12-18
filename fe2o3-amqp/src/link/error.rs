@@ -757,6 +757,9 @@ impl std::error::Error for MessageDecodeError {}
 /// Errors associated with receiving
 #[derive(Debug, thiserror::Error)]
 pub enum RecvError {
+    /// The section decoder implements message format zero only.
+    #[error("Unsupported message format {0}")]
+    UnsupportedMessageFormat(u32),
     /// Errors found in link state
     #[error("Local error: {:?}", .0)]
     LinkStateError(LinkStateError),
@@ -836,9 +839,9 @@ impl RecvError {
     pub fn recovery(&self) -> ErrorRecovery {
         match self {
             Self::LinkStateError(error) => error.recovery(),
-            Self::MaterializationBoundExceeded | Self::InvalidMessageEncoding(_) => {
-                ErrorRecovery::ReconnectConnection
-            }
+            Self::UnsupportedMessageFormat(_)
+            | Self::MaterializationBoundExceeded
+            | Self::InvalidMessageEncoding(_) => ErrorRecovery::ReconnectConnection,
             Self::TransferLimitExceeded
             | Self::MessageDecode(_)
             | Self::IllegalRcvSettleModeInTransfer => ErrorRecovery::UseLink,

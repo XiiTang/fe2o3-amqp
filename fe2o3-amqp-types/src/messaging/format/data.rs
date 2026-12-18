@@ -144,6 +144,10 @@ impl FromBody<'_> for Batch<Data> {
     fn from_body(deserializable: Self::Body) -> Self {
         deserializable
     }
+    fn append_batch(&mut self, next: Self) -> bool {
+        self.extend(next);
+        true
+    }
 }
 
 impl FromEmptyBody for Batch<Data> {}

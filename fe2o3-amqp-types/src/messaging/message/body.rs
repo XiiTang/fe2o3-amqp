@@ -302,6 +302,14 @@ where
     fn from_body(deserializable: Self::Body) -> Self {
         deserializable
     }
+    fn append_batch(&mut self, next: Self) -> bool {
+        match (self, next) {
+            (Self::Data(a), Self::Data(b)) => a.extend(b),
+            (Self::Sequence(a), Self::Sequence(b)) => a.extend(b),
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl<T> FromEmptyBody for Body<T> {

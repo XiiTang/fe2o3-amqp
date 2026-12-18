@@ -340,8 +340,17 @@ where
                 }
                 Field::Body => {
                     let deserializable: Option<B::Body> = seq.next_element()?;
-                    body = deserializable.map(<B as FromBody>::from_body);
-                    count += 1;
+                    let next = deserializable
+                        .map(B::from_body)
+                        .ok_or_else(|| de::Error::custom("Missing body section"))?;
+                    if let Some(previous) = &mut body {
+                        if !previous.append_batch(next) {
+                            return Err(de::Error::custom("Incompatible body sections"));
+                        }
+                    } else {
+                        body = Some(next);
+                        count += 1;
+                    }
                 }
                 Field::Footer => {
                     footer = seq.next_element()?;
@@ -377,7 +386,7 @@ where
         D: serde::Deserializer<'de>,
     {
         deserializer.deserialize_struct(
-            DESCRIBED_BASIC,
+            serde_amqp::__constants::MESSAGE_SECTIONS,
             &[
                 DESCRIPTOR,
                 "header",
@@ -627,6 +636,46 @@ mod tests {
     };
 
     use super::Message;
+
+    #[test]
+    fn alternating_sections_keep_each_batch_and_footer() {
+        for (code, name) in [
+            (0x75, "amqp:data:binary"),
+            (0x76, "amqp:amqp-sequence:list"),
+        ] {
+            let mut buf = Vec::new();
+            for i in 0..12 {
+                if i % 2 == 0 {
+                    buf.extend([0, 0x53, code]);
+                } else {
+                    buf.extend([0, 0xa3, name.len() as u8]);
+                    buf.extend(name.as_bytes());
+                }
+                if code == 0x75 {
+                    buf.extend([0xa0, 1, i]);
+                } else {
+                    buf.extend([0xc0, 3, 1, 0x50, i]);
+                }
+            }
+            let mut mixed = buf.clone();
+            mixed.extend([0, 0x53, 0x77, 0x40]);
+            assert!(from_slice::<Deserializable<Message<Body<Value>>>>(&mixed).is_err());
+            buf.extend([0, 0x53, 0x78, 0xc1, 1, 0]);
+            let Deserializable(message): Deserializable<Message<Body<Value>>> =
+                from_slice(&buf).unwrap();
+            assert!(message.footer.is_some());
+            let expected = if code == 0x75 {
+                Body::Data((0..12).map(|i| Data(vec![i].into())).collect())
+            } else {
+                Body::Sequence(
+                    (0..12)
+                        .map(|i| AmqpSequence(vec![Value::Ubyte(i)]))
+                        .collect(),
+                )
+            };
+            assert_eq!(message.body, expected);
+        }
+    }
 
     #[test]
     fn test_convert_data_into_message() {

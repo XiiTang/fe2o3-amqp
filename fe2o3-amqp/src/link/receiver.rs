@@ -8,7 +8,8 @@ use fe2o3_amqp_types::{
         self, DeliveryTag, Fields, Handle, LinkError, ReceiverSettleMode, Role, SequenceNo,
     },
     messaging::{
-        Accepted, Address, DeliveryState, FromBody, Modified, Rejected, Released, Source, Target,
+        message::DecodeIntoMessage, Accepted, Address, DeliveryState, Modified, Rejected, Released,
+        Source, Target,
     },
     performatives::{Attach, Detach, Disposition, Transfer},
 };
@@ -281,7 +282,7 @@ impl Receiver {
         observer: &mut O,
     ) -> Result<ReceiverReadStep<T>, RecvError>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
         self.inner.recv_observed(observer).await
@@ -364,7 +365,7 @@ impl Receiver {
         before: &mut F,
     ) -> Result<ReceiverDetachStep<T>, ReceiverDetachError<E>>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
         F: FnMut() -> Result<G, E> + Send,
         G: Send,
@@ -498,7 +499,7 @@ impl Receiver {
         observer: &mut O,
     ) -> Result<ReceiverCollectionStep<T>, RecvError>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
         let retirement = self
@@ -602,7 +603,7 @@ impl Receiver {
         before: &mut F,
     ) -> Result<ReceiverDetachStep<T>, ReceiverDetachError<E>>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
         F: FnMut() -> Result<G, E> + Send,
         G: Send,
@@ -823,7 +824,7 @@ impl Receiver {
     /// receiver.accept(&delivery).await.unwrap();
     /// ```
     ///
-    /// Another option to use a custom type is to implement the [`FromBody`] trait on a custom type.
+    /// Another option to use a custom type is to implement the [`fe2o3_amqp_types::messaging::FromBody`] trait on a custom type.
     ///
     /// ```rust,ignore
     /// #[derive(Deserialize)]
@@ -858,7 +859,7 @@ impl Receiver {
     /// for more details.
     pub async fn recv<T>(&mut self) -> Result<Delivery<T>, RecvError>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
     {
         self.inner.recv().await
     }
@@ -1634,7 +1635,7 @@ where
 {
     pub(crate) async fn recv<T>(&mut self) -> Result<Delivery<T>, RecvError>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
     {
         match self.recv_observed(&mut NoopTransferObserver).await? {
             ReceiverReadStep::Delivery(delivery) => Ok(delivery),
@@ -1647,7 +1648,7 @@ where
         observer: &mut O,
     ) -> Result<ReceiverReadStep<T>, RecvError>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
         loop {
@@ -1670,7 +1671,7 @@ where
         observer: &mut O,
     ) -> Result<Option<Delivery<T>>, ReceiveFault>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
         if self.self_close.is_some() {
@@ -1737,7 +1738,7 @@ where
         observer: &mut O,
     ) -> Result<Option<Delivery<T>>, ReceiveFault>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
         let mut commit = TransferCommit { committed: false };
@@ -2022,7 +2023,7 @@ where
         commit: &mut TransferCommit,
     ) -> Result<Option<Delivery<T>>, ReceiveFault>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
         // Enforce the negotiated max-message-size of the link before
@@ -2091,7 +2092,7 @@ where
         commit: &mut TransferCommit,
     ) -> Result<Option<Delivery<T>>, ReceiveFault>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
     {
         use super::incoming_recovery::Kind;
@@ -2285,6 +2286,9 @@ where
                 return self
                     .close_on_malformed_delivery(ReceiverTransferError::DeliveryTagIsNone, context)
                     .map(|()| None);
+            }
+            if let Some(format @ 1..) = transfer.message_format {
+                return Err(RecvError::UnsupportedMessageFormat(format).into());
             }
             if transfer.message_format.is_none() {
                 return Err(
@@ -4038,7 +4042,7 @@ mod tests {
             payload: Payload,
         ) -> Result<Option<Delivery<T>>, RecvError>
         where
-            for<'de> T: FromBody<'de> + Send,
+            T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         {
             match self
                 .receive_transfer(
@@ -5335,6 +5339,28 @@ mod tests {
             RecvError::InconsistentFieldInMultiFrameDelivery
         ));
         assert!(matches!(inner.link.local_state, LinkState::Closed));
+    }
+
+    #[tokio::test]
+    async fn unsupported_message_format_precedes_prefix_and_body_decode() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for more in [false, true] {
+                let (mut inner, _session, _outgoing, tx) = make_receiver_inner_with_channels(4096);
+                let mut first = make_incoming_transfer(1, Some(vec![1]), more, false);
+                first.message_format = Some(1);
+                tx.try_send(make_link_frame(
+                    first,
+                    encoded_message_payload("looks valid"),
+                ))
+                .unwrap();
+                assert!(matches!(
+                    inner.recv::<String>().await,
+                    Err(RecvError::UnsupportedMessageFormat(1))
+                ));
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// A continuation whose present message-format differs from the first

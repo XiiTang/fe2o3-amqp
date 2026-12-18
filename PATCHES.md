@@ -1824,3 +1824,17 @@ Covered by array_counts_each_description_per_element and
 nested_array_descriptors_share_names_across_elements, and Boundless
 state_validation::codec and controller::received. Retire with the shared
 array constructor and admission patch when upstream provides these properties.
+
+### Format zero and measured receive
+
+Message decoding appends adjacent Data or Sequence batches across descriptor
+aliases and counts them once. The generic transparent vector still compares
+descriptors literally. See Azure/go-amqp 50f41d03bbae1fddb5425263f7cc004adee31024
+`message.go:268-291` for accumulation by section kind. A first transfer
+with a nonzero format cannot enter the format-zero section scanner. The
+receiver accepts DecodeIntoMessage so the application can measure allocations
+around the single admitted decode, preserving an absent body. Covered by
+alternating_sections_keep_each_batch_and_footer,
+unsupported_message_format_precedes_prefix_and_body_decode and Boundless
+controller::received. Retire when upstream groups aliases, gates section
+decoding by format and lets the caller measure the whole decode.

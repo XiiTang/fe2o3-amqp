@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use fe2o3_amqp_types::{
     definitions::{Fields, Handle},
-    messaging::{message::DecodeIntoMessage, FromBody},
+    messaging::message::DecodeIntoMessage,
 };
 
 use crate::{
@@ -105,7 +105,7 @@ where
         section_offset: u64,
     ) -> Result<Delivery<T>, Self::TransferError>
     where
-        for<'de> T: FromBody<'de> + Send,
+        T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         P: AsByteIterator + Send,
     {
         match self.local_state {

@@ -1109,7 +1109,11 @@ where
     {
         // The name should override parent struct encoding
         let cur_encoding = self.struct_encoding.clone();
-        let result = if name == DESCRIBED_BASIC {
+        let result = if name == crate::__constants::MESSAGE_SECTIONS {
+            // A message has seven logical fields but an arbitrary number of body sections.
+            self.struct_encoding = StructEncoding::DescribedBasic;
+            visitor.visit_seq(DescribedAccess::basic(self, u32::MAX))
+        } else if name == DESCRIBED_BASIC {
             self.struct_encoding = StructEncoding::DescribedBasic;
             visitor.visit_seq(DescribedAccess::basic(self, fields.len() as u32))
         } else if name == DESCRIBED_LIST {

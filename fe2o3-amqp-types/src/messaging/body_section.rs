@@ -262,6 +262,11 @@ pub trait FromBody<'de>: Sized + FromEmptyBody {
 
     /// Convert back to the type from a `DeserializableBody`
     fn from_body(deserializable: Self::Body) -> Self;
+
+    /// Join adjacent batches separated by a change of descriptor encoding.
+    fn append_batch(&mut self, _next: Self) -> bool {
+        false
+    }
 }
 
 /* -------------------------------------------------------------------------- */

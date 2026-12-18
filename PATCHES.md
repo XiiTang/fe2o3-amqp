@@ -1739,3 +1739,8 @@ non-null requested filters. Peer preferences do not select the sender's
 actual settlement mode or require an address. Boundless exercises both
 roles through tests::state_validation::negotiation. Reassess these patches
 when upstream covers the same Session, Flow and Attach cases.
+
+A queued overrun retains the first Transfer's receive-window slot until
+dequeue. The relay discards its continuation frames through completion or
+abort, even across a new grant. The relay test omits the continuation ID
+and tag and checks that the new credit remains available.

@@ -503,7 +503,7 @@ where
                 payload,
                 queue_slot,
             )?,
-            LinkFrame::TransferLimitExceeded => unreachable!("incoming receiver error"),
+            LinkFrame::TransferLimitExceeded { .. } => unreachable!("incoming receiver error"),
             LinkFrame::Disposition(disposition, attachment) => self
                 .session
                 .on_outgoing_disposition(disposition, Some(attachment))

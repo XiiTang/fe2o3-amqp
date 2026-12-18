@@ -768,6 +768,7 @@ pub(crate) enum LinkRelay<O> {
         unsettled: ArcReceiverUnsettledMap,
         receiver_settle_mode: ReceiverSettleMode,
         more: bool,
+        discarding: bool,
         current_tag: Option<DeliveryTag>,
         current_delivery_id: Option<DeliveryNumber>,
     },
@@ -801,6 +802,7 @@ impl LinkRelay<()> {
             unsettled,
             receiver_settle_mode,
             more: false,
+            discarding: false,
             current_tag: None,
             current_delivery_id: None,
         }
@@ -830,6 +832,7 @@ impl LinkRelay<()> {
                 unsettled,
                 receiver_settle_mode,
                 more,
+                discarding,
                 current_tag,
                 current_delivery_id,
                 ..
@@ -840,6 +843,7 @@ impl LinkRelay<()> {
                 unsettled,
                 receiver_settle_mode,
                 more,
+                discarding,
                 current_tag,
                 current_delivery_id,
             },
@@ -1003,11 +1007,18 @@ impl LinkRelay<OutputAttachment> {
                 output_handle,
                 unsettled,
                 more,
+                discarding,
                 current_tag,
                 current_delivery_id,
                 flow_state,
                 ..
             } => {
+                // A rejected delivery has no route or parser state. Its tail
+                // cannot become a new delivery after an intervening grant.
+                if *discarding {
+                    *discarding = transfer.more && !transfer.aborted;
+                    return Ok(None);
+                }
                 let first = !*more;
                 if first
                     && (transfer.delivery_id.is_none()
@@ -1024,8 +1035,11 @@ impl LinkRelay<OutputAttachment> {
                 }
                 // Order credit against Flow at the relay, even when the reader is paused.
                 if first && !transfer.resume && flow_state.consume(1).is_err() {
+                    *discarding = transfer.more && !transfer.aborted;
                     unsettled
-                        .until_terminated(tx.send(LinkFrame::TransferLimitExceeded))
+                        .until_terminated(tx.send(LinkFrame::TransferLimitExceeded {
+                            _window_slot: window_slot,
+                        }))
                         .await?
                         .map_err(|_| LinkRelayError::UnattachedHandle)?;
                     return Ok(None);
@@ -1436,14 +1450,25 @@ mod incoming_identity_tests {
                         .unwrap();
                     assert!(matches!(rx.try_recv(), Ok(LinkFrame::Transfer { .. })));
                 }
+                let mut overrun = transfer();
+                overrun.more = true;
                 relay
-                    .on_incoming_transfer(transfer(), Payload::new(), None)
+                    .on_incoming_transfer(overrun.clone(), Payload::new(), None)
                     .await
                     .unwrap();
+                flow.lock.write().link_credit = 1;
+                overrun.more = false;
+                overrun.delivery_tag = None;
+                overrun.delivery_id = None;
+                relay
+                    .on_incoming_transfer(overrun, Payload::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(flow.link_credit(), 1);
                 assert!(matches!(rx.try_recv(), Ok(LinkFrame::Transfer { .. })));
                 assert!(matches!(
                     rx.try_recv(),
-                    Ok(LinkFrame::TransferLimitExceeded)
+                    Ok(LinkFrame::TransferLimitExceeded { .. })
                 ));
             }
         }

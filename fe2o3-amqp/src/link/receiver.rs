@@ -392,7 +392,7 @@ impl Receiver {
                 .await
                 .ok_or_else(|| ReceiverDetachError::Receive(self.inner.stopped()))?;
             match frame {
-                LinkFrame::TransferLimitExceeded => {
+                LinkFrame::TransferLimitExceeded { .. } => {
                     return Err(ReceiverDetachError::Receive(
                         RecvError::TransferLimitExceeded,
                     ))
@@ -529,7 +529,9 @@ impl Receiver {
                 }
             };
             match frame {
-                LinkFrame::TransferLimitExceeded => return Err(RecvError::TransferLimitExceeded),
+                LinkFrame::TransferLimitExceeded { .. } => {
+                    return Err(RecvError::TransferLimitExceeded)
+                }
                 LinkFrame::Transfer {
                     performative,
                     payload,
@@ -1547,18 +1549,12 @@ where
     }
 
     fn as_new_link_relay(&self, tx: mpsc::Sender<LinkFrame>) -> LinkRelay<()> {
-        LinkRelay::Receiver {
+        LinkRelay::new_receiver(
             tx,
-            output_handle: (),
-            flow_state: self.link.flow_state().clone(),
-            unsettled: self.link.unsettled().clone(),
-            receiver_settle_mode: self.link.rcv_settle_mode().clone(),
-            // This only controls whether a multi-transfer delivery id
-            // will be added to sessions map
-            more: false,
-            current_tag: None,
-            current_delivery_id: None,
-        }
+            self.link.flow_state().clone(),
+            self.link.unsettled().clone(),
+            self.link.rcv_settle_mode().clone(),
+        )
     }
 
     fn session_control(&self) -> &mpsc::Sender<SessionControl> {
@@ -1670,7 +1666,7 @@ where
         }
         let frame = self.incoming.recv().await.ok_or_else(|| self.stopped())?;
         match frame {
-            LinkFrame::TransferLimitExceeded => Err(RecvError::TransferLimitExceeded.into()),
+            LinkFrame::TransferLimitExceeded { .. } => Err(RecvError::TransferLimitExceeded.into()),
             LinkFrame::Transfer {
                 performative,
                 payload,

@@ -168,16 +168,7 @@ where
             None,
             shared.unsettled_limits,
         )?);
-        let link_handle = LinkRelay::Receiver {
-            tx: incoming_tx,
-            output_handle: (),
-            flow_state: flow_state_producer,
-            unsettled: unsettled.clone(),
-            receiver_settle_mode: rcv_settle_mode.clone(),
-            more: false,
-            current_tag: None,
-            current_delivery_id: None,
-        };
+        let link_handle = LinkRelay::new_receiver(incoming_tx,flow_state_producer,unsettled.clone(),rcv_settle_mode.clone());
 
         // Allocate link in session
         let input_handle = InputHandle::from(remote_attach.handle.clone());

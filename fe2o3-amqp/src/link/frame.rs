@@ -18,7 +18,9 @@ pub(crate) type LinkIncomingItem = LinkFrame;
 /// and one the session relays to a link carries the relay's.
 // #[derive(Debug)]
 pub(crate) enum LinkFrame {
-    TransferLimitExceeded,
+    TransferLimitExceeded {
+        _window_slot: Option<crate::session::receive_window::Slot>,
+    },
     Attach(Attach),
     Flow(LinkFlow, AttachmentId),
     Transfer {
@@ -49,7 +51,7 @@ pub(crate) fn clear_continuation_fields(transfer: &mut Transfer) {
 impl std::fmt::Debug for LinkFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TransferLimitExceeded => f.write_str("TransferLimitExceeded"),
+            Self::TransferLimitExceeded { .. } => f.write_str("TransferLimitExceeded"),
             Self::Attach(arg0) => f.debug_tuple("Attach").field(arg0).finish(),
             Self::Flow(arg0, arg1) => f.debug_tuple("Flow").field(arg0).field(arg1).finish(),
             Self::Transfer {

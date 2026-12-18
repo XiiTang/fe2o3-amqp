@@ -185,11 +185,6 @@ where
             Err(attach_error) => {
                 // Complete attach then detach should any error happen
                 link.send_attach(&outgoing, false).await?;
-                match attach_error {
-                    SenderAttachError::SndSettleModeNotSupported => {
-                        // FIXME: The initiating side is responsible for checking whether the desired modes are supported?
-                    }
-                    _ => {
                         return Err(link
                             .handle_attach_error(
                                 attach_error,
@@ -198,8 +193,6 @@ where
                                 &session.control,
                             )
                             .await);
-                    }
-                }
             }
         }
 

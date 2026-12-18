@@ -556,7 +556,7 @@ impl SenderInner<ControlLink> {
                     Some(link::LinkFrame::Flow(..)) => {},
                     Some(link::LinkFrame::Attach(_)|link::LinkFrame::Disposition(..)) =>
                         return Err(ControllerSendError::NonTerminalDeliveryState),
-                    Some(link::LinkFrame::Transfer { .. }|link::LinkFrame::Acquisition(_)) =>
+                    Some(link::LinkFrame::TransferLimitExceeded|link::LinkFrame::Transfer { .. }|link::LinkFrame::Acquisition(_)) =>
                         return Err(ControllerSendError::IllegalDeliveryState),
                     None => return Err(control_link_error(match self.link.session_stop_reason.get() {
                         Some(reason)=>LinkStateError::SessionStopped(reason.clone()),

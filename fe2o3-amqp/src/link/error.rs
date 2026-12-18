@@ -253,6 +253,10 @@ pub enum SenderAttachError {
     #[error("Link name is not unique.")]
     DuplicatedLinkName,
 
+    /// All handles permitted by the peer's Begin are allocated.
+    #[error("No free handle within handle-max")]
+    HandleMaxExceeded(u32),
+
     /// Illegal link state
     #[error("Illegal link state")]
     IllegalState,
@@ -274,40 +278,11 @@ pub enum SenderAttachError {
     #[error("Control link is not implemented without enabling the `transaction` feature")]
     CoordinatorIsNotImplemented,
 
-    /// The sender requested a definite settlement mode (`settled` or `unsettled`)
-    /// that conflicts with the receiver's declared *desired* settlement mode in
-    /// the attach response.
-    ///
-    /// The `snd-settle-mode` field in the attach response from the receiver only
-    /// expresses the receiver's desired settlement mode for the sender. When the
-    /// sender initiates the attach, the sender's own choice is the settlement
-    /// mode in use, and the receiver SHOULD respect it. A response of `mixed` is
-    /// tolerated regardless of the sender's choice, so this error is only
-    /// produced when neither side declares `mixed` and the two definite values
-    /// differ, e.g. the sender requests `settled` while the receiver responds
-    /// `unsettled` (or vice versa). Such a conflict signals a receiver that
-    /// expects settlement behavior the sender will not provide, so the attach
-    /// is rejected with this error instead of risking broken settlement at
-    /// delivery time.
-    #[error(
-        "The requested snd-settle-mode conflicts with the remote peer's desired settlement mode"
-    )]
-    SndSettleModeNotSupported,
-
     /// When set to true by the receiving link endpoint this field indicates creation of a
     /// dynamically created node. In this case the address field will contain the address of the
     /// created node.
     #[error("The address field contins the address of the created node when dynamic is set by the receiving endpoint")]
     TargetAddressIsNoneWhenDynamicIsTrue,
-
-    /// When set to true by the receiving link endpoint, this field constitutes a request for the sending
-    /// peer to dynamically create a node at the source. In this case the address field MUST NOT be set
-    #[error("Source address must not be set when dynamic is set by the receiving endpoint")]
-    SourceAddressIsSomeWhenDynamicIsTrue,
-
-    /// If the dynamic field is not set to true this field MUST be left unset.
-    #[error("If the dynamic field is not set to true this field MUST be left unset")]
-    DynamicNodePropertiesIsSomeWhenDynamicIsFalse,
 
     /// Desired TransactionCapabilities is not supported
     #[cfg(feature = "transaction")]
@@ -457,6 +432,10 @@ pub enum ReceiverAttachError {
     #[error("Link name is not unique.")]
     DuplicatedLinkName,
 
+    /// All handles permitted by the peer's Begin are allocated.
+    #[error("No free handle within handle-max")]
+    HandleMaxExceeded(u32),
+
     /// Illegal link state
     #[error("Illegal link state")]
     IllegalState,
@@ -487,22 +466,10 @@ pub enum ReceiverAttachError {
     // ///
     // /// The sender SHOULD respect the receiver’s desired settlement mode ***if
     // /// the receiver initiates*** the attach exchange and the sender supports the desired mode
-    // #[error("When set at the sender this indicates the actual settlement mode in use")]
-    // SndSettleModeNotSupported,
-    /// When dynamic is set to true by the sending link endpoint, this field constitutes a request
-    /// for the receiving peer to dynamically create a node at the target. In this case the address
-    /// field MUST NOT be set.
-    #[error("Target address MUST not be set when dynamic is set to by a sending link endpoint")]
-    TargetAddressIsSomeWhenDynamicIsTrue,
-
     /// When set to true by the sending link endpoint this field indicates creation of a dynamically created
     /// node. In this case the address field will contain the address of the created node
     #[error("When set to true by the sending link endpoint this field indicates creation of a dynamically created node")]
     SourceAddressIsNoneWhenDynamicIsTrue,
-
-    /// If the dynamic field is not set to true this field MUST be left unset.
-    #[error("If the dynamic field is not set to true this field MUST be left unset")]
-    DynamicNodePropertiesIsSomeWhenDynamicIsFalse,
 
     /// Remote peer closed the link with an error
     #[error("Remote peer closed with error {:?}", .0)]
@@ -519,6 +486,7 @@ impl From<AllocLinkError> for ReceiverAttachError {
             AllocLinkError::SessionNotMapped => Self::SessionNotMapped,
             AllocLinkError::NativeBufferTooLarge => Self::NativeBufferTooLarge,
             AllocLinkError::SessionStopped(reason) => Self::SessionStopped(reason),
+            AllocLinkError::HandleMaxExceeded(max) => Self::HandleMaxExceeded(max),
             AllocLinkError::DuplicatedLinkName => Self::DuplicatedLinkName,
         }
     }
@@ -540,13 +508,7 @@ impl<'a> TryFrom<&'a ReceiverAttachError> for definitions::Error {
             ReceiverAttachError::ExpectImmediateDetach => AmqpError::NotAllowed.into(),
             ReceiverAttachError::CoordinatorIsNotImplemented => AmqpError::NotImplemented.into(),
             ReceiverAttachError::InitialDeliveryCountIsNone => AmqpError::InvalidField.into(),
-            ReceiverAttachError::TargetAddressIsSomeWhenDynamicIsTrue => {
-                AmqpError::InvalidField.into()
-            }
             ReceiverAttachError::SourceAddressIsNoneWhenDynamicIsTrue => {
-                AmqpError::InvalidField.into()
-            }
-            ReceiverAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse => {
                 AmqpError::InvalidField.into()
             }
             _ => return Err(value),
@@ -562,6 +524,7 @@ impl From<AllocLinkError> for SenderAttachError {
             AllocLinkError::SessionNotMapped => Self::SessionNotMapped,
             AllocLinkError::NativeBufferTooLarge => Self::NativeBufferTooLarge,
             AllocLinkError::SessionStopped(reason) => Self::SessionStopped(reason),
+            AllocLinkError::HandleMaxExceeded(max) => Self::HandleMaxExceeded(max),
             AllocLinkError::DuplicatedLinkName => Self::DuplicatedLinkName,
         }
     }
@@ -628,13 +591,7 @@ impl<'a> TryFrom<&'a SenderAttachError> for definitions::Error {
             SenderAttachError::NonAttachFrameReceived => AmqpError::NotAllowed.into(),
             SenderAttachError::ExpectImmediateDetach => AmqpError::NotAllowed.into(),
             SenderAttachError::CoordinatorIsNotImplemented => AmqpError::NotImplemented.into(),
-            SenderAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse => {
-                AmqpError::InvalidField.into()
-            }
             SenderAttachError::TargetAddressIsNoneWhenDynamicIsTrue => {
-                AmqpError::InvalidField.into()
-            }
-            SenderAttachError::SourceAddressIsSomeWhenDynamicIsTrue => {
                 AmqpError::InvalidField.into()
             }
 

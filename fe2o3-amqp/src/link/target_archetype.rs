@@ -20,27 +20,15 @@ impl VerifyTargetArchetype for Target {
         // link endpoint where the dynamic flag is set to true (that is where the receiver has
         // created an addressable node at the request of the sender and is now communicating the
         // address of that created node).
-        if other.dynamic && other.address.is_none() {
+        if self.dynamic && other.address.is_none() {
             Err(SenderAttachError::TargetAddressIsNoneWhenDynamicIsTrue)
-        } else if !other.dynamic && other.dynamic_node_properties.is_some() {
-            // If the dynamic field is not set to true this field MUST be left unset.
-            Err(SenderAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse)
         } else {
             Ok(())
         }
     }
 
-    fn verify_as_receiver(&self, other: &Self) -> Result<(), ReceiverAttachError> {
-        // The address of the target MUST NOT be set when sent on a attach frame sent by the sending
-        // link endpoint where the dynamic flag is set to true (that is where the sender is
-        // requesting the receiver to create an addressable node).
-        if other.dynamic && other.address.is_some() {
-            Err(ReceiverAttachError::TargetAddressIsSomeWhenDynamicIsTrue)
-        } else if !other.dynamic && other.dynamic_node_properties.is_some() {
-            Err(ReceiverAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse)
-        } else {
-            Ok(())
-        }
+    fn verify_as_receiver(&self, _other: &Self) -> Result<(), ReceiverAttachError> {
+        Ok(())
     }
 }
 

@@ -503,6 +503,7 @@ where
                 payload,
                 queue_slot,
             )?,
+            LinkFrame::TransferLimitExceeded => unreachable!("incoming receiver error"),
             LinkFrame::Disposition(disposition, attachment) => self
                 .session
                 .on_outgoing_disposition(disposition, Some(attachment))
@@ -1224,6 +1225,20 @@ mod detached_attachment_tests {
             _link_inboxes: Vec::new(),
         }
     }
+    #[tokio::test]
+    async fn handle_limit_is_inclusive_and_reusable() {
+        let mut h = harness();
+        h.engine.session.remote_handle_max = 0;
+        let first = h.allocate("one");
+        assert_eq!(first.handle.0, 0);
+        assert!(matches!(
+            h.engine.session.allocate_link("two".into(), None),
+            Err(crate::session::error::AllocLinkError::HandleMaxExceeded(0))
+        ));
+        assert!(h.engine.session.deallocate_link(&first));
+        assert_eq!(h.allocate("two").handle.0, 0);
+    }
+
     impl Harness {
         fn allocate(&mut self, name: &str) -> OutputAttachment {
             self.allocate_with_end(name, None)
@@ -1266,7 +1281,7 @@ mod detached_attachment_tests {
                 .engine
                 .session
                 .link_by_name
-                .get_mut(name)
+                .get_mut(&(fe2o3_amqp_types::definitions::Role::Sender, name.to_owned()))
                 .unwrap()
                 .take()
                 .unwrap();
@@ -2025,7 +2040,19 @@ mod end_drain_tests {
         for (handle, relay) in relays.into_iter().enumerate() {
             let name = format!("link-{handle}");
             session.allocate_link(name.clone(), Some(relay)).unwrap();
-            let relay = session.link_by_name.get_mut(&name).unwrap().take().unwrap();
+            let relay = session
+                .link_by_name
+                .get_mut(&(
+                    if handle == 0 {
+                        Role::Receiver
+                    } else {
+                        Role::Sender
+                    },
+                    name,
+                ))
+                .unwrap()
+                .take()
+                .unwrap();
             session
                 .link_by_input_handle
                 .insert(InputHandle(handle as u32), relay);

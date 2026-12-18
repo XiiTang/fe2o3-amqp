@@ -1718,3 +1718,24 @@ pending output it polls one error Close once. It skips final sink shutdown
 so a blocked write or a silent peer cannot delay the original failure.
 The incoming channel tests cover a trailing End on a live session, a previous
 local Close and a full duplex with and without an outstanding flush.
+
+## Session and link negotiation
+
+Boundless opens both link roles and transaction controllers. The Session
+indexes names by local role and uses the peer's inclusive Begin handle limit
+when reserving output slots. Both the direct and buffered Transfer paths
+require local and remote window room. See session::engine's handle reuse
+test and session::transfer_queue's zero-window test.
+
+LinkRelay debits receiver credit when a new delivery starts, before any
+later Flow can drain or echo it. A credit overrun travels in the receiver
+inbox in frame order. Continuations and resumptions spend no new credit.
+LinkFlowState uses wrapping delivery distances for both roles. The tests in
+link::incoming_identity_tests and link::state exercise queued deliveries,
+abort, resume, drain and wrap.
+
+Attach checks the address of a node requested locally and the presence of
+non-null requested filters. Peer preferences do not select the sender's
+actual settlement mode or require an address. Boundless exercises both
+roles through tests::state_validation::negotiation. Reassess these patches
+when upstream covers the same Session, Flow and Attach cases.

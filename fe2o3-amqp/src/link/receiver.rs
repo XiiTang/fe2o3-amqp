@@ -392,6 +392,11 @@ impl Receiver {
                 .await
                 .ok_or_else(|| ReceiverDetachError::Receive(self.inner.stopped()))?;
             match frame {
+                LinkFrame::TransferLimitExceeded => {
+                    return Err(ReceiverDetachError::Receive(
+                        RecvError::TransferLimitExceeded,
+                    ))
+                }
                 LinkFrame::Transfer {
                     performative,
                     payload,
@@ -524,6 +529,7 @@ impl Receiver {
                 }
             };
             match frame {
+                LinkFrame::TransferLimitExceeded => return Err(RecvError::TransferLimitExceeded),
                 LinkFrame::Transfer {
                     performative,
                     payload,
@@ -1664,6 +1670,7 @@ where
         }
         let frame = self.incoming.recv().await.ok_or_else(|| self.stopped())?;
         match frame {
+            LinkFrame::TransferLimitExceeded => Err(RecvError::TransferLimitExceeded.into()),
             LinkFrame::Transfer {
                 performative,
                 payload,

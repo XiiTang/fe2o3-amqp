@@ -1005,6 +1005,7 @@ impl LinkRelay<OutputAttachment> {
                 more,
                 current_tag,
                 current_delivery_id,
+                flow_state,
                 ..
             } => {
                 let first = !*more;
@@ -1020,6 +1021,14 @@ impl LinkRelay<OutputAttachment> {
                         || (!first && current_tag.as_ref().is_some_and(|current| current != tag))
                 }) {
                     return Err(LinkRelayError::InvalidTransfer);
+                }
+                // Order credit against Flow at the relay, even when the reader is paused.
+                if first && !transfer.resume && flow_state.consume(1).is_err() {
+                    unsettled
+                        .until_terminated(tx.send(LinkFrame::TransferLimitExceeded))
+                        .await?
+                        .map_err(|_| LinkRelayError::UnattachedHandle)?;
+                    return Ok(None);
                 }
                 // A mismatched continuation ID belongs to the existing
                 // receiver parser's malformed-delivery path. It cannot prove
@@ -1380,6 +1389,66 @@ mod incoming_identity_tests {
         serde_amqp::from_slice(&[0, 0x53, 0x14, 0xc0, 7, 4, 0x43, 0x43, 0xa0, 1, 0x55, 0x43])
             .unwrap()
     }
+    #[tokio::test]
+    async fn receiver_charges_first_frame_before_echo_and_queues_overrun() {
+        for resume in [false, true] {
+            for abort in [Some(0), Some(1), None] {
+                let (tx, mut rx) = mpsc::channel(4);
+                let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                    initial_delivery_count: u32::MAX,
+                    delivery_count: u32::MAX,
+                    link_credit: 3,
+                    available: 0,
+                    drain: false,
+                    properties: None,
+                }));
+                let store = Arc::new(unsettled_store::Store::new(None, None).unwrap());
+                let mut relay =
+                    LinkRelay::new_receiver(tx, flow.clone(), store, ReceiverSettleMode::First)
+                        .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+                let mut frame = transfer();
+                frame.resume = resume;
+                frame.more = true;
+                frame.aborted = abort == Some(0);
+                relay
+                    .on_incoming_transfer(frame.clone(), Payload::new(), None)
+                    .await
+                    .unwrap();
+                assert_eq!(flow.link_credit(), if resume { 3 } else { 2 });
+                let (echo, _) = relay
+                    .on_incoming_flow(LinkFlow {
+                        delivery_count: Some(2),
+                        echo: true,
+                        drain: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((echo.delivery_count, echo.link_credit), (Some(2), Some(0)));
+                if !frame.aborted {
+                    frame.resume = false;
+                    frame.more = false;
+                    frame.aborted = abort == Some(1);
+                    relay
+                        .on_incoming_transfer(frame, Payload::new(), None)
+                        .await
+                        .unwrap();
+                    assert!(matches!(rx.try_recv(), Ok(LinkFrame::Transfer { .. })));
+                }
+                relay
+                    .on_incoming_transfer(transfer(), Payload::new(), None)
+                    .await
+                    .unwrap();
+                assert!(matches!(rx.try_recv(), Ok(LinkFrame::Transfer { .. })));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(LinkFrame::TransferLimitExceeded)
+                ));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn unsettled_receiver_relay_caps_count_and_bytes_before_forwarding() {
         for limits in [UnsettledLimits::new(1, 128), UnsettledLimits::new(10, 2)] {

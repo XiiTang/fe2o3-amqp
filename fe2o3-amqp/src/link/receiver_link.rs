@@ -87,11 +87,6 @@ where
         section_number: u32,
         section_offset: u64,
     ) -> Result<(), Self::TransferError> {
-        // link-credit is defined as
-        // "The current maximum number of messages that can be handled
-        // at the receiver endpoint of the link"
-        // So there is no need to decrement the link-credit on incomplete delivery
-
         let state = DeliveryState::Received(Received {
             section_number,
             section_offset,
@@ -119,12 +114,6 @@ where
             _ => return Err(ReceiverTransferError::IllegalState),
         }
 
-        // ReceiverFlowState will not wait until link credit is available.
-        // Will return with an error if there is not enough link credit.
-        self.flow_state.consume(1)?;
-
-        // This only takes care of whether the message is considered
-        // sett
         let settled_by_sender = transfer.settled.unwrap_or(false)
             || !transfer.delivery_tag.as_ref().is_some_and(|tag| {
                 self.unsettled
@@ -763,6 +752,7 @@ where
             | ReceiverAttachError::IllegalState
             | ReceiverAttachError::NonAttachFrameReceived
             | ReceiverAttachError::ExpectImmediateDetach
+            | ReceiverAttachError::HandleMaxExceeded(_)
             | ReceiverAttachError::RemoteClosedWithError(_) => attach_error,
 
             ReceiverAttachError::DuplicatedLinkName => {
@@ -781,7 +771,6 @@ where
                     })
             }
 
-            // ReceiverAttachError::SndSettleModeNotSupported
             ReceiverAttachError::IncomingSourceIsNone => {
                 // Just send detach immediately
                 let err = self
@@ -797,9 +786,7 @@ where
 
             ReceiverAttachError::CoordinatorIsNotImplemented
             | ReceiverAttachError::InitialDeliveryCountIsNone
-            | ReceiverAttachError::SourceAddressIsNoneWhenDynamicIsTrue
-            | ReceiverAttachError::TargetAddressIsSomeWhenDynamicIsTrue
-            | ReceiverAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse => {
+            | ReceiverAttachError::SourceAddressIsNoneWhenDynamicIsTrue => {
                 match (&attach_error).try_into() {
                     Ok(error) => match self.send_detach(writer, true, Some(error)).await {
                         Ok(_) => recv_detach(self, reader, attach_error).await,

@@ -316,7 +316,12 @@ mod tests {
         ));
     }
     #[tokio::test]
-    async fn zero_peer_window_keeps_a_bounded_backlog_without_blocking_controls() {
+    async fn zero_window_keeps_a_bounded_backlog_without_blocking_controls() {
+        for local in [false, true] {
+            check_window(local).await;
+        }
+    }
+    async fn check_window(local: bool) {
         let (tx, mut rx) = mpsc::channel(2);
         let bytes = Arc::new(Semaphore::new(2 * 1028));
         let writer = Sender {
@@ -330,6 +335,11 @@ mod tests {
             Arc::new(OnceLock::new()),
         );
         let attachment = session.allocate_link("link".into(), None).unwrap();
+        let next = session.next_outgoing_id;
+        if local {
+            session.outgoing_window = 0;
+            session.remote_incoming_window = 2;
+        }
         for id in 0..2 {
             send_transfer(&writer, transfer_of(attachment.id, id))
                 .await
@@ -373,6 +383,18 @@ mod tests {
             .unwrap();
         assert!(matches!(rx.recv().await.unwrap(), LinkFrame::Detach(_, _)));
         session.remote_incoming_window = 2;
+        if local {
+            assert!(session
+                .prepare_session_frames_from_buffered_transfers(Vec::new())
+                .unwrap()
+                .is_empty());
+            assert_eq!(session.next_outgoing_id, next);
+            drop(session);
+            waiting.await.unwrap();
+            drop(rx.recv().await.unwrap());
+            assert_eq!(bytes.available_permits(), 2 * 1028);
+            return;
+        }
         let frames = session
             .prepare_session_frames_from_buffered_transfers(Vec::new())
             .unwrap();

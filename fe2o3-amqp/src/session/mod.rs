@@ -406,6 +406,7 @@ pub struct Session {
     pub(crate) incoming_window: TransferNumber,
     pub(crate) outgoing_window: TransferNumber,
     pub(crate) handle_max: Handle,
+    remote_handle_max: u32,
 
     // remote amqp states
     pub(crate) incoming_channel: Option<IncomingChannel>,
@@ -434,7 +435,7 @@ pub struct Session {
     // local links by output handle, with the attachment each handle is
     // allocated to
     pub(crate) link_name_by_output_handle: Slab<OutputLink>,
-    pub(crate) link_by_name: HashMap<String, Option<LinkRelay<OutputAttachment>>>,
+    pub(crate) link_by_name: HashMap<(Role, String), Option<LinkRelay<OutputAttachment>>>,
     pub(crate) link_by_input_handle: HashMap<InputHandle, LinkRelay<OutputAttachment>>,
     // Attachments whose own detach/close has been sent and is still awaiting
     // the peer's answer
@@ -463,7 +464,7 @@ impl RetiringLink {
 
 #[derive(Debug)]
 pub(crate) struct OutputLink {
-    name: String,
+    name: (Role, String),
     id: AttachmentId,
 }
 
@@ -699,12 +700,24 @@ impl Session {
         Ok(None)
     }
 
+    pub(crate) fn reply_key(attach: &Attach) -> (Role, String) {
+        let local = match attach.role {
+            Role::Sender => Role::Receiver,
+            Role::Receiver => Role::Sender,
+        };
+        (local, attach.name.clone())
+    }
+
+    fn transfer_allowed(&self) -> bool {
+        self.outgoing_window != 0 && self.remote_incoming_window != 0
+    }
+
     fn prepare_session_frames_from_buffered_transfers(
         &mut self,
         mut output_frame_buffer: Vec<SessionFrame>,
     ) -> Result<Vec<SessionFrame>, SessionInnerError> {
         // Drain the buffered transfers as much as possible
-        while self.remote_incoming_window > 0 {
+        while self.transfer_allowed() {
             if let Some((input_handle, attachment, transfer, payload, queue_slot)) =
                 self.remote_incoming_window_exhausted_buffer.pop_front()
             {
@@ -738,7 +751,7 @@ impl Session {
 
         // Then process the current transfer if there is still space in the
         // remote-incoming-window
-        if self.remote_incoming_window > 0 {
+        if self.transfer_allowed() {
             frames.extend(self.on_outgoing_transfer_inner(
                 cur_input_handle,
                 cur_attachment,
@@ -865,11 +878,22 @@ impl endpoint::Session for Session {
             self.retire_link_allocation(&attachment);
         }
 
-        // check whether link name is duplciated
+        let role = match &link_relay {
+            Some(LinkRelay::Receiver { .. }) => Role::Receiver,
+            _ => Role::Sender,
+        };
+        let link_name = (role, link_name);
         if self.link_by_name.contains_key(&link_name) {
             return Err(AllocLinkError::DuplicatedLinkName);
         }
 
+        // The limit is fixed by Begin. Every previously allocated slot,
+        // including a vacant one, is within it.
+        let key = self.link_name_by_output_handle.vacant_key();
+        let handle = u32::try_from(key)
+            .ok()
+            .filter(|h| *h <= self.remote_handle_max)
+            .ok_or(AllocLinkError::HandleMaxExceeded(self.remote_handle_max))?;
         let retirement = link_relay.as_ref().and_then(LinkRelay::retirement);
         if let Some(link) = &retirement {
             let continuation = self
@@ -894,7 +918,7 @@ impl endpoint::Session for Session {
         // get a new entry index
         let entry = self.link_name_by_output_handle.vacant_entry();
         let attachment = OutputAttachment {
-            handle: OutputHandle(entry.key() as u32),
+            handle: OutputHandle(handle),
             id: AttachmentId::allocate(),
         };
 
@@ -929,9 +953,13 @@ impl endpoint::Session for Session {
             // The listener projects this existing collision refusal to HandleInUse.
             return Err(AllocLinkError::DuplicatedLinkName);
         }
-        match self.allocate_link(link_name, None) {
+        let key = match &link_relay {
+            LinkRelay::Sender { .. } => (Role::Sender, link_name.clone()),
+            LinkRelay::Receiver { .. } => (Role::Receiver, link_name.clone()),
+        };
+        match self.allocate_link(link_name, Some(link_relay)) {
             Ok(attachment) => {
-                let value = link_relay.with_output_handle(attachment.clone());
+                let value = self.link_by_name.get_mut(&key).unwrap().take().unwrap();
                 self.install_relay(input_handle, value);
                 Ok(attachment)
             }
@@ -991,6 +1019,7 @@ impl endpoint::Session for Session {
 
         self.incoming_channel = Some(channel);
         self.next_incoming_id = begin.next_outgoing_id;
+        self.remote_handle_max = begin.handle_max.0;
         self.remote_incoming_window = begin.incoming_window;
         self.remote_outgoing_window = begin.outgoing_window;
 
@@ -1002,7 +1031,7 @@ impl endpoint::Session for Session {
         if self.link_by_input_handle.contains_key(&input_handle) {
             return Err(SessionInnerError::HandleInUse);
         }
-        match self.link_by_name.get_mut(&attach.name) {
+        match self.link_by_name.get_mut(&Self::reply_key(&attach)) {
             Some(link) => match link.take() {
                 Some(mut relay) => {
                     // Only Sender need to update the receiver settle mode
@@ -1044,9 +1073,7 @@ impl endpoint::Session for Session {
 
         // Process buffered outgoing transfer frames if the updated remote-incoming-window is
         // greater than 0
-        if self.remote_incoming_window > 0
-            && !self.remote_incoming_window_exhausted_buffer.is_empty()
-        {
+        if self.transfer_allowed() && !self.remote_incoming_window_exhausted_buffer.is_empty() {
             let mut output_frame_buffer = Vec::with_capacity(
                 self.remote_incoming_window_exhausted_buffer
                     .len()
@@ -1461,7 +1488,7 @@ impl endpoint::Session for Session {
             return Ok(None);
         }
         // Check if remote-incoming-window is exhausted
-        if self.remote_incoming_window == 0 {
+        if !self.transfer_allowed() {
             // exhausted
             self.remote_incoming_window_exhausted_buffer.push_back((
                 input_handle,

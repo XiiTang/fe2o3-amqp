@@ -1137,6 +1137,7 @@ where
             | SenderAttachError::IllegalState
             | SenderAttachError::NonAttachFrameReceived
             | SenderAttachError::ExpectImmediateDetach
+            | SenderAttachError::HandleMaxExceeded(_)
             | SenderAttachError::RemoteClosedWithError(_) => attach_error,
 
             SenderAttachError::DuplicatedLinkName => {
@@ -1155,8 +1156,7 @@ where
                     })
             }
 
-            SenderAttachError::SndSettleModeNotSupported
-            | SenderAttachError::IncomingTargetIsNone => {
+            SenderAttachError::IncomingTargetIsNone => {
                 // Just send detach immediately
                 let err = self
                     .send_detach(writer, true, None)
@@ -1170,9 +1170,7 @@ where
             }
 
             SenderAttachError::CoordinatorIsNotImplemented
-            | SenderAttachError::SourceAddressIsSomeWhenDynamicIsTrue
-            | SenderAttachError::TargetAddressIsNoneWhenDynamicIsTrue
-            | SenderAttachError::DynamicNodePropertiesIsSomeWhenDynamicIsFalse => {
+            | SenderAttachError::TargetAddressIsNoneWhenDynamicIsTrue => {
                 try_detach_with_error(self, attach_error, writer, reader).await
             }
             #[cfg(feature = "transaction")]
@@ -1386,16 +1384,6 @@ where
         // sender initiates the attach, the sender's own choice is the settlement mode in
         // use and the receiver SHOULD respect it, failing the attach if it cannot.
         //
-        // A definite conflict (neither side is `mixed`) is still treated as an error
-        // because it signals a receiver that expects a settlement behavior the sender
-        // will not provide; a `mixed` response is tolerated either way.
-        if let (SenderSettleMode::Settled, SenderSettleMode::Unsettled)
-        | (SenderSettleMode::Unsettled, SenderSettleMode::Settled) =
-            (&self.snd_settle_mode, &remote_attach.snd_settle_mode)
-        {
-            return Err(SenderAttachError::SndSettleModeNotSupported);
-        }
-
         self.max_message_size =
             get_max_message_size(self.max_message_size, remote_attach.max_message_size);
 

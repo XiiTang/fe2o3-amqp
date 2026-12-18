@@ -322,6 +322,10 @@ pub(crate) enum AllocLinkError {
 
     #[error("Link name must be unique")]
     DuplicatedLinkName,
+
+    /// All handles permitted by the peer's Begin are allocated.
+    #[error("No free handle within handle-max")]
+    HandleMaxExceeded(u32),
 }
 
 /// Error with attempting to end a session

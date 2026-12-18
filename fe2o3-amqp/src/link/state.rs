@@ -149,10 +149,8 @@ impl LinkFlowState<role::SenderMarker> {
         );
 
         if let Some(link_credit_rcv) = flow.link_credit {
-            let link_credit = delivery_count_rcv
-                .saturating_add(link_credit_rcv)
-                .saturating_sub(state.delivery_count);
-            state.link_credit = link_credit;
+            let outstanding = state.delivery_count.wrapping_sub(delivery_count_rcv);
+            state.link_credit = link_credit_rcv.saturating_sub(outstanding);
         }
 
         // available
@@ -199,7 +197,13 @@ impl LinkFlowState<role::ReceiverMarker> {
         // despite its name, the delivery-count is not a count but a sequence number
         // initialized at an arbitrary point by the sender.
         if let Some(delivery_count) = flow.delivery_count {
-            state.delivery_count = delivery_count;
+            // Transfers already relayed count toward the sender's advance.
+            let advance = delivery_count.wrapping_sub(state.delivery_count);
+            if advance < (1 << 31) {
+                let spent = advance.min(state.link_credit);
+                state.delivery_count = state.delivery_count.wrapping_add(spent);
+                state.link_credit -= spent;
+            }
         }
 
         // link credit
@@ -392,6 +396,43 @@ mod tests {
         let producer = Producer::new(notifier.clone(), flow_state.clone());
         let consumer = Consumer::new(notifier, flow_state);
         (producer, consumer)
+    }
+
+    #[tokio::test]
+    async fn sender_credit_wraps_and_subtracts_outstanding_deliveries() {
+        let (mut producer, consumer) = create_sender_flow_state_producer_and_consumer();
+        let mut count = 0u32;
+        for grant in [i32::MAX as u32, i32::MAX as u32, 1] {
+            producer
+                .produce((
+                    LinkFlow {
+                        delivery_count: Some(count),
+                        link_credit: Some(grant),
+                        drain: true,
+                        ..Default::default()
+                    },
+                    OutputHandle(0),
+                ))
+                .await;
+            count = count.wrapping_add(grant);
+            assert_eq!(consumer.try_consume(1), None);
+        }
+        for (reported, grant, expected) in
+            [(count, 1, Some(count.to_be_bytes())), (count - 1, 1, None)]
+        {
+            producer
+                .produce((
+                    LinkFlow {
+                        delivery_count: Some(reported),
+                        link_credit: Some(grant),
+                        ..Default::default()
+                    },
+                    OutputHandle(0),
+                ))
+                .await;
+            assert_eq!(consumer.try_consume(1), expected);
+            assert_eq!(consumer.try_consume(1), None);
+        }
     }
 
     #[tokio::test]

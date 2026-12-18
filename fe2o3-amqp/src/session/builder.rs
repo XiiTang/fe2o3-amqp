@@ -175,6 +175,7 @@ impl Builder {
             incoming_window: self.incoming_window,
             outgoing_window: self.outgoing_window,
             handle_max: self.handle_max,
+            remote_handle_max: u32::MAX,
             incoming_channel: None,
             next_incoming_id: 0,
             need_flow_count: 0,

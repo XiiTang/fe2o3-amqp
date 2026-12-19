@@ -1157,6 +1157,87 @@ mod incoming_tests {
         }
     }
 
+    #[tokio::test]
+    async fn numbered_transfer_crosses_detach_before_sibling_uses_next_slot() {
+        use crate::{
+            endpoint::Session as _,
+            session::engine::detached_attachment_tests::{harness, transfer},
+        };
+        use fe2o3_amqp_types::{definitions::Role, performatives::Disposition};
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for replay in [false, true] {
+                let mut h = harness();
+                let (io, peer_io) = tokio::io::duplex(4);
+                let mut peer = Transport::<_, Frame>::bind(peer_io, 4096, None);
+                let (_control, control) = mpsc::channel(1);
+                let mut engine = ConnectionEngine {
+                    transport: Transport::bind(io, 4096, None),
+                    connection: Connection::new(ConnectionState::Opened, test_open()),
+                    control,
+                    outgoing_session_frames: std::mem::replace(&mut h.written, mpsc::channel(1).1),
+                    heartbeat: HeartBeat::never(),
+                    write_pending: false,
+                    retired_allocations: Default::default(),
+                };
+                engine.on_heartbeat().await.unwrap();
+                assert!(futures_util::poll!(engine.transport.flush()).is_pending());
+                let room = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+                let a = h.attach("A");
+                let first = h.engine.session.next_outgoing_id;
+                h.window(first, u32::from(!replay)).await;
+                h.handle(transfer(a.id, 1, &room)).await;
+                if replay {
+                    h.window(first, 1).await;
+                }
+                h.peer_detaches().await;
+                assert!(h.engine.session.delivery_tag_by_id.is_empty());
+                let b = h.attach("B");
+                h.handle(transfer(b.id, 2, &room)).await;
+                h.window(first, 1).await;
+                assert_eq!(engine.outgoing_session_frames.len(), 2);
+                let (flush, heartbeat) = tokio::join!(engine.transport.flush(), peer.next());
+                flush.unwrap();
+                assert!(matches!(heartbeat.unwrap().unwrap().body, FrameBody::Empty));
+                for index in 0..3 {
+                    let queued = engine.outgoing_session_frames.try_recv().unwrap();
+                    engine.write_pending = false;
+                    engine.on_outgoing_session_frames(queued).await.unwrap();
+                    assert!(engine.write_pending);
+                    let (flush, wire) = tokio::join!(engine.transport.flush(), peer.next());
+                    flush.unwrap();
+                    match wire.unwrap().unwrap().body {
+                        FrameBody::Transfer { performative, .. } if index != 1 => {
+                            let id = first + index / 2;
+                            assert_eq!(performative.delivery_id, Some(id));
+                            if index == 0 {
+                                h.window(id + 1, 1).await;
+                            } else {
+                                assert_eq!(h.engine.session.delivery_tag_by_id.len(), 1);
+                                h.engine
+                                    .session
+                                    .on_incoming_disposition(Disposition {
+                                        role: Role::Receiver,
+                                        first: id,
+                                        last: None,
+                                        settled: true,
+                                        state: None,
+                                        batchable: false,
+                                    })
+                                    .unwrap();
+                            }
+                        }
+                        FrameBody::Detach(_) if index == 1 => {}
+                        other => panic!("unexpected wire frame {other:?}"),
+                    }
+                }
+                assert!(h.engine.session.delivery_tag_by_id.is_empty());
+                assert_eq!(room.available_permits(), 2);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     /// The real Close control closes outbound admission before writing Close.
     /// Its receipt by the peer gates already-in-flight session input: it must
     /// still reach the original relay, without any frame following our Close.

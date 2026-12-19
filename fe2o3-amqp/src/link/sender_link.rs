@@ -395,6 +395,10 @@ where
             unsettled: self.unsettled.clone(),
             delivery_tag: (!moved).then(|| delivery_tag.clone()),
         });
+        #[cfg(feature = "test-util")]
+        if first.more {
+            self.unsettled.test_hook(3);
+        }
         for (transfer, payload) in frames {
             let payload_len = payload.len();
             let frame = LinkFrame::Transfer {

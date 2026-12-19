@@ -105,6 +105,11 @@ impl std::fmt::Debug for Sender {
 }
 
 impl Sender {
+    /// Pause outside the Store lock after the first fragment of a delivery.
+    #[cfg(feature = "test-util")]
+    pub fn after_prefix_for_tests(&self, callback: impl FnOnce() + Send + 'static) {
+        self.inner.link.unsettled.set_test_hook(3, callback);
+    }
     /// Pause after the final native queue handoff, outside the Store lock.
     /// Enabled only for deterministic consumer regressions.
     #[cfg(feature = "test-util")]

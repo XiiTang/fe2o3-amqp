@@ -1878,3 +1878,37 @@ frames after peer teardown and preserve the FIFO before local End.
 See go-amqp 50f41d03 session.go:385–397,623–641 for crossing input.
 Covered by submission_checks, session_cutoff, writer_cutoff and the
 detached attachment tests.
+
+### Peer teardown versus locally ordered output
+
+Compared upstream v0.18.4 (db963a09) and e5092ae7. Both
+fe2o3-amqp/src/session/engine.rs:276 and connection/engine.rs:383
+drain queued business output before replying to peer End and Close.
+Boundless amqp1/client.rs State::submit and client/connection.rs
+Client::closed retain local handoff facts while teardown withdraws the
+route. Draining on peer teardown can put a queued Transfer or Attach on
+a route the peer has already ended. Discard that work and send the owed
+reply. The writer also checks the Session route for already forwarded
+frames. Keep upstream's local drains (318 and 425) so preceding work
+stays ahead of our End or Close. Keep crossing input to resolve earlier
+outcomes, suppressing fresh output from Flow, settlement and Detach
+after EndSent. See session_cutoff_releases_buffered_and_queued_transfers,
+writer_cutoff_drops_queued_attach_but_sends_the_terminal_reply and
+a_local_close_keeps_crossing_session_frames_without_later_output.
+
+A peer Detach ends only one attachment. Like go-amqp 50f41d03
+session.go:682–707, charge the window only for committed Transfers.
+Here the ordered writer queue commits a numbered Transfer before the
+Detach reply. Cancelling it there would spend a sibling's window without
+a wire frame. Keep filtering before numbering, including window replay.
+Boundless amqp1/client.rs State::submit relies on sibling progress.
+See numbered_transfer_crosses_detach_before_sibling_uses_next_slot.
+The Sender prefix probe is test-only for Boundless's interrupted Post test.
+
+The caller admission hook, FIFO commitment and cancellation fixture
+are integration changes. Upstream has no Boundless claim book. The
+inherited peer drains, post-End output and stale queued Disposition
+are tracked by Boundless #1708. The draft upstream report “Retire
+queued link work on peer teardown and suppress output after End”
+awaits project-lead approval. The upstream queue and Disposition lack
+the fork's route identities, so a direct patch transplant is impractical.

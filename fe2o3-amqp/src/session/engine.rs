@@ -1171,7 +1171,7 @@ mod allocation_cancel_tests {
 /// no handle: a transfer, link flow or local detach the link made for it,
 /// queued before the reply went out, is not written after the reply.
 #[cfg(test)]
-mod detached_attachment_tests {
+pub(crate) mod detached_attachment_tests {
     use super::*;
     use crate::{
         endpoint::{AttachmentId, InputHandle, LinkFlow, OutgoingChannel, OutputAttachment},
@@ -1207,13 +1207,13 @@ mod detached_attachment_tests {
         /// A later attachment holds the same handle when the frame arrives.
         HandleReused,
     }
-    struct Harness {
-        engine: SessionEngine<super::super::Session>,
+    pub(crate) struct Harness {
+        pub(crate) engine: SessionEngine<super::super::Session>,
         link_frames: mpsc::Sender<LinkFrame>,
-        written: mpsc::Receiver<SessionFrame>,
+        pub(crate) written: mpsc::Receiver<SessionFrame>,
         _link_inboxes: Vec<mpsc::Receiver<LinkFrame>>,
     }
-    fn harness() -> Harness {
+    pub(crate) fn harness() -> Harness {
         let (conn_control, _) = mpsc::channel(1);
         let (_, control) = mpsc::channel(1);
         let (_, incoming) = mpsc::channel(1);
@@ -1290,7 +1290,7 @@ mod detached_attachment_tests {
         }
         /// Allocates a sender link named `name` and attaches it as the peer's
         /// input handle 0.
-        fn attach(&mut self, name: &str) -> OutputAttachment {
+        pub(crate) fn attach(&mut self, name: &str) -> OutputAttachment {
             let attachment = self.allocate(name);
             let relay = self
                 .engine
@@ -1306,7 +1306,7 @@ mod detached_attachment_tests {
                 .insert(InputHandle(0), relay);
             attachment
         }
-        async fn peer_detaches(&mut self) {
+        pub(crate) async fn peer_detaches(&mut self) {
             let detach = Detach {
                 handle: 0u32.into(),
                 closed: true,
@@ -1317,13 +1317,16 @@ mod detached_attachment_tests {
                 .await
                 .unwrap();
         }
-        async fn handle(&mut self, frame: LinkFrame) {
+        pub(crate) async fn handle(&mut self, frame: LinkFrame) {
             self.engine.on_outgoing_link_frames(frame).await.unwrap();
         }
         async fn peer_opens_window(&mut self) {
+            self.window(self.engine.session.next_outgoing_id, 8).await;
+        }
+        pub(crate) async fn window(&mut self, next: u32, slots: u32) {
             let flow = Flow {
-                next_incoming_id: Some(self.engine.session.next_outgoing_id),
-                incoming_window: 8,
+                next_incoming_id: Some(next),
+                incoming_window: slots,
                 next_outgoing_id: 0,
                 outgoing_window: 8,
                 handle: None,
@@ -1686,7 +1689,11 @@ mod detached_attachment_tests {
         ));
     }
 
-    fn transfer(attachment: AttachmentId, tag: u8, permit: &Arc<Semaphore>) -> LinkFrame {
+    pub(crate) fn transfer(
+        attachment: AttachmentId,
+        tag: u8,
+        permit: &Arc<Semaphore>,
+    ) -> LinkFrame {
         let mut performative: Transfer =
             serde_amqp::from_slice(&[0, 0x53, 0x14, 0xc0, 7, 4, 0x43, 0x43, 0xa0, 1, 0x55, 0x43])
                 .unwrap();

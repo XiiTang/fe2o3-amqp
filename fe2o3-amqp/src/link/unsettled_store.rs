@@ -82,7 +82,7 @@ pub(crate) struct Store<T> {
     #[cfg(test)]
     before_receiver_write: BeforeReceiverWrite,
     #[cfg(any(test, feature = "test-util"))]
-    test_hooks: [TestHook; 3],
+    test_hooks: [TestHook; 4],
 }
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Default)]

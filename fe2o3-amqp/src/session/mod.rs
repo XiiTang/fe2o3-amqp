@@ -647,12 +647,14 @@ impl Session {
         // endpoint state.
         self.remote_incoming_window = self.remote_incoming_window.saturating_sub(1);
 
-        let slot = &self.link_name_by_output_handle[transfer.handle.0 as usize];
+        // Numbering commits this Transfer ahead of any Detach reply in
+        // the connection FIFO. Only loss of the entire Session can discard
+        // its sequence number without stranding a sibling's window.
         let body = SessionFrameBody::Transfer {
             performative: transfer,
             payload,
         };
-        let mut frame = self.routed_frame(body, Some(slot));
+        let mut frame = self.routed_frame(body, None);
         frame.queue_slot = queue_slot;
         Ok(Some(frame))
     }

@@ -1638,34 +1638,36 @@ mod tests {
         assert_eq!(inner.link.max_frame_size, 1020);
     }
 
-    #[tokio::test]
-    async fn borrowed_detach_survives_timeout_without_replaying_detach() {
+    #[tokio::test(start_paused = true)]
+    async fn borrowed_detach_resumes_after_dispatch_without_replaying_detach() {
         let (inner, _session, mut outgoing, incoming) = make_sender_inner_with_channels(4096);
         let mut sender = Sender { inner };
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), sender.detach_borrowed())
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            {
+                let first = sender.detach_borrowed();
+                tokio::pin!(first);
+                tokio::select! {
+                    result = &mut first => panic!("Detach completed before reply: {result:?}"),
+                    frame = outgoing.recv() => assert!(matches!(frame, Some(LinkFrame::Detach(_, _)))),
+                }
+            }
+            incoming
+                .send(LinkFrame::Detach(
+                    fe2o3_amqp_types::performatives::Detach {
+                        handle: 0.into(),
+                        closed: false,
+                        error: None,
+                    },
+                    crate::endpoint::AttachmentId::allocate(),
+                ))
                 .await
-                .is_err()
-        );
-        assert!(matches!(
-            outgoing.recv().await.unwrap(),
-            LinkFrame::Detach(_, _)
-        ));
-        incoming
-            .send(LinkFrame::Detach(
-                fe2o3_amqp_types::performatives::Detach {
-                    handle: 0.into(),
-                    closed: false,
-                    error: None,
-                },
-                crate::endpoint::AttachmentId::allocate(),
-            ))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), sender.detach_borrowed())
-            .await
-            .unwrap()
-            .unwrap();
+                .unwrap();
+            sender.detach_borrowed().await.unwrap();
+        })
+        .await
+        .expect("the exchange completes without advancing time");
+        assert_eq!(start, tokio::time::Instant::now());
         assert!(outgoing.try_recv().is_err());
         assert!(sender.into_detached().is_ok());
     }

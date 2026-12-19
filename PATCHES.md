@@ -1861,3 +1861,9 @@ in fe2o3-amqp and the Boundless Artemis transaction tests.
 track_work observes the first session queue handoff of a Post or retirement
 so local refusals do not consume multi-session participation. Exercised in
 Boundless's controller tests.
+
+## Borrowed Detach cancellation
+
+The Boundless sender close path can lose its waiter after dispatch.
+borrowed_detach_resumes_after_dispatch_without_replaying_detach cancels
+at the observed frame with time paused and checks the reply and frame count.

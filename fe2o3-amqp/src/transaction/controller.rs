@@ -208,15 +208,27 @@ pub(crate) async fn declare_on_link(
             None => LinkStateError::IllegalState, // defensive: no stop reason recorded; failure is link-local
         })?;
     let outcome = outcome?;
-    outcome
-        .ok_or(ControllerSendError::NonTerminalDeliveryState)?
-        .declared_or_else(|state| {
-            if let DeliveryState::Rejected(rejected) = state {
-                ControllerSendError::Rejected(rejected)
-            } else {
-                ControllerSendError::IllegalDeliveryState
-            }
-        })
+    grant(outcome.ok_or(ControllerSendError::NonTerminalDeliveryState)?)
+}
+
+// The tracker retains the actual reply. Never create an owner whose cleanup
+// would have to echo an illegal transaction-id (AMQP 4.5.4).
+/// Whether this Declare reply can supply the ID for outgoing work.
+pub fn usable_grant(value: &Declared) -> bool { value.txn_id.len() <= 32 }
+
+fn grant(state: DeliveryState) -> Result<Declared, ControllerSendError> {
+    match state {
+        DeliveryState::Declared(value) if usable_grant(&value) => Ok(value),
+        DeliveryState::Rejected(value) => Err(ControllerSendError::Rejected(value)),
+        _ => Err(ControllerSendError::IllegalDeliveryState),
+    }
+}
+
+#[test]
+fn grant_length() {
+    let reply = |n| DeliveryState::Declared(Declared {txn_id: vec![0;n].into()});
+    assert_eq!(grant(reply(32)).unwrap().txn_id.len(),32);
+    assert!(matches!(grant(reply(33)),Err(ControllerSendError::IllegalDeliveryState)));
 }
 
 /// Send a discharge message on the control link.
@@ -440,10 +452,7 @@ impl SharedTransaction {
             let outcome = inner
                 .send_control_tracked(message, &dispatched, tracking.as_ref())
                 .await?;
-            outcome.declared_or_else(|state| match state {
-                DeliveryState::Rejected(rejected) => ControllerSendError::Rejected(rejected),
-                _ => ControllerSendError::IllegalDeliveryState,
-            })?
+            grant(outcome)?
         };
         Ok(Self {
             controller,

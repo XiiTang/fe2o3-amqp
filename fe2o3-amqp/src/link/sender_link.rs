@@ -369,6 +369,8 @@ where
                 payload: first_payload,
             });
             #[cfg(feature = "transaction")]
+            crate::transaction::work_dispatched();
+            #[cfg(feature = "transaction")]
             if let Some(tracker) = tracking {
                 tracker.first_admitted(attachment.id);
             }

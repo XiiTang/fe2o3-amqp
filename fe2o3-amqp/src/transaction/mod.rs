@@ -302,7 +302,7 @@ pub trait TransactionPosting: TransactionBase {
             Ok(DeliveryFut::new(
                 settlement,
                 sender.inner.link.session_stop_reason.clone(),
-            ))
+            ).for_post(self.txn_id()))
         }
     }
 
@@ -363,7 +363,7 @@ where
     Ok(DeliveryFut::new(
         settlement,
         sender.inner.link.session_stop_reason.clone(),
-    ))
+    ).for_post(txn_id))
 }
 
 /// Send a ref of transactional posting with the given `batchable` flag.
@@ -391,7 +391,7 @@ where
     Ok(DeliveryFut::new(
         settlement,
         sender.inner.link.session_stop_reason.clone(),
-    ))
+    ).for_post(txn_id))
 }
 
 /// Transactional acquisition (AMQP 1.0 §4.4.3)
@@ -609,3 +609,20 @@ impl TransactionPosting for Transaction<'_> {}
 impl TransactionAcquisition for Transaction<'_> {}
 
 impl TransactionExt for Transaction<'_> {}
+
+tokio::task_local! {
+    static PARTICIPATION: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Record the first native handoff of the scoped Post or retirement, including
+/// a first fragment followed by cancellation before the last fragment.
+pub async fn track_work<F: Future>(
+    dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    work: F,
+) -> F::Output {
+    PARTICIPATION.scope(dispatched, work).await
+}
+
+pub(crate) fn work_dispatched() {
+    let _ = PARTICIPATION.try_with(|flag| flag.store(true, std::sync::atomic::Ordering::Release));
+}

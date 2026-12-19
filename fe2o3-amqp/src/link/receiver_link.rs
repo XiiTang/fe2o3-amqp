@@ -283,6 +283,8 @@ where
                             Some(reason) => Self::DispositionError::SessionStopped(reason.clone()),
                             None => Self::DispositionError::IllegalState, // defensive: no stop reason recorded; failure is link-local
                         })?;
+                    #[cfg(feature = "transaction")]
+                    crate::transaction::work_dispatched();
                 }
 
                 Ok(())

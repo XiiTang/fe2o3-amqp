@@ -1846,3 +1846,15 @@ null. As in Azure/go-amqp 50f41d03bbae1fddb5425263f7cc004adee31024
 `link.go:229-240` for an unsuitable negotiated link, send a closing Detach
 without a protocol error. Retire when upstream closes the unusable link.
 Covered by missing_filter_closes_attached_link.
+
+## Transaction identifiers
+
+Keep the posting transaction ID through DeliveryFut and require it in the
+Post conversion before projecting an outcome (AMQP 4.4.1). At both Declare
+entry points preserve the tracked reply but never construct a transaction
+that would echo an ID longer than 32 bytes (4.5.4), even on drop.
+Covered by post_correlation and grant_length in fe2o3-amqp.
+
+track_work observes the first session queue handoff of a Post or retirement
+so local refusals do not consume multi-session participation. Exercised in
+Boundless's controller tests.

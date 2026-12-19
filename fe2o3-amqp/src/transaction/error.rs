@@ -273,7 +273,7 @@ impl FromDeliveryState for PostResult {
         Err(PostError::IllegalDeliveryState)
     }
 
-    fn from_delivery_state(state: DeliveryState) -> Self {
+    fn from_delivery_state(state: DeliveryState, expected: Option<&[u8]>) -> Self {
         match state {
             DeliveryState::Received(_)
             | DeliveryState::Accepted(_)
@@ -281,6 +281,7 @@ impl FromDeliveryState for PostResult {
             | DeliveryState::Released(_)
             | DeliveryState::Modified(_)
             | DeliveryState::Declared(_) => Err(PostError::IllegalDeliveryState),
+            DeliveryState::TransactionalState(ref txn) if expected != Some(txn.txn_id.as_ref()) => Err(PostError::IllegalDeliveryState),
             DeliveryState::TransactionalState(txn) => match txn.outcome {
                 Some(Outcome::Accepted(value)) => Ok(Outcome::Accepted(value)),
                 Some(Outcome::Rejected(value)) => Ok(Outcome::Rejected(value)),
@@ -345,4 +346,16 @@ mod tests {
             other => panic!("unexpected result: {:?}", other),
         }
     }
+}
+
+#[test]
+fn post_correlation() {
+    use fe2o3_amqp_types::transaction::TransactionalState;
+    let state = DeliveryState::TransactionalState(TransactionalState {
+        txn_id: vec![0,255].into(), outcome: Some(Outcome::Accepted(Accepted {}))
+    });
+    for expected in [None, Some(&[0,254][..])] {
+        assert!(matches!(PostResult::from_delivery_state(state.clone(),expected),Err(PostError::IllegalDeliveryState)));
+    }
+    assert!(matches!(PostResult::from_delivery_state(state,Some(&[0,255])),Ok(Outcome::Accepted(_))));
 }

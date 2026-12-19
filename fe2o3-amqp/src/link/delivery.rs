@@ -401,6 +401,7 @@ pin_project! {
         // Reserved for future use on actively sending disposition from Sender
         settlement: Settlement,
         outcome_marker: PhantomData<O>,
+        expected_transaction: Option<Vec<u8>>,
         // Why the session (or its connection) stopped, consulted when the
         // settlement oneshot dies
         session_stop_reason: Arc<OnceLock<SessionStopReason>>,
@@ -416,8 +417,15 @@ impl<O> DeliveryFut<O> {
         Self {
             settlement,
             outcome_marker: PhantomData,
+            expected_transaction: None,
             session_stop_reason,
         }
+    }
+
+    #[cfg(feature = "transaction")]
+    pub(crate) fn for_post(mut self, txn_id: &[u8]) -> Self {
+        self.expected_transaction = Some(txn_id.to_vec());
+        self
     }
 
     /// Get the delivery tag
@@ -448,7 +456,7 @@ pub trait FromDeliveryState {
     fn from_none() -> Self;
 
     /// how to interprete a DeliveryState
-    fn from_delivery_state(state: DeliveryState) -> Self;
+    fn from_delivery_state(state: DeliveryState, expected_transaction: Option<&[u8]>) -> Self;
 }
 
 /// This trait defines how to interprete `tokio::sync::oneshot::error::RecvError`,
@@ -497,7 +505,7 @@ impl FromDeliveryState for SendResult {
         Err(SendError::IllegalDeliveryState)
     }
 
-    fn from_delivery_state(state: DeliveryState) -> Self {
+    fn from_delivery_state(state: DeliveryState, _: Option<&[u8]>) -> Self {
         match state {
             // DeliveryState::Accepted(accepted) | DeliveryState::Received(_) => Ok(accepted),
             // DeliveryState::Rejected(rejected) => Err(SendError::Rejected(rejected)),
@@ -539,7 +547,10 @@ where
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(result) => {
                         match result {
-                            Ok(Ok(Some(state))) => Poll::Ready(O::from_delivery_state(state)),
+                            Ok(Ok(Some(state))) => Poll::Ready(O::from_delivery_state(
+                                state,
+                                this.expected_transaction.as_deref(),
+                            )),
                             Ok(Ok(None)) => Poll::Ready(O::from_none()),
                             // A link-state error was delivered through the
                             // channel (e.g. the remote closed the link while

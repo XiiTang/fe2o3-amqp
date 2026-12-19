@@ -45,20 +45,23 @@ where
                     .clone()
                     .ok_or(Self::FlowError::IllegalState)?;
 
-                let flow = self.get_link_flow(
-                    attachment.handle.into(),
-                    link_credit,
-                    drain,
-                    echo,
-                    include_properties,
-                );
-                writer
-                    .send(LinkFrame::Flow(flow, attachment.id))
-                    .await // cancel safe
-                    .map_err(|_| match self.session_stop_reason.get() {
+                let room = writer.control_room().await.map_err(|_| {
+                    match self.session_stop_reason.get() {
                         Some(reason) => Self::FlowError::SessionStopped(reason.clone()),
-                        None => Self::FlowError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                    })
+                        None => Self::FlowError::IllegalState,
+                    }
+                })?;
+                super::submit_work(|| {
+                    let flow = self.get_link_flow(
+                        attachment.handle.into(),
+                        link_credit,
+                        drain,
+                        echo,
+                        include_properties,
+                    );
+                    room.send(LinkFrame::Flow(flow, attachment.id));
+                })
+                .ok_or(Self::FlowError::IllegalState)
             })
             .await?
     }
@@ -268,26 +271,43 @@ where
                     state: Some(state),
                     batchable,
                 };
-                let unsettled_state = self.unsettled.dispose_checked(
-                    &delivery_info,
-                    settled,
-                    disposition.state.as_ref().expect("local disposition state"),
-                    || self.check_control(&disposition),
-                )?;
-                if unsettled_state.is_some() {
-                    let frame = LinkFrame::Disposition(disposition, delivery_info.attachment);
-                    writer
-                        .send(frame)
-                        .await // cancel safe
-                        .map_err(|_| match self.session_stop_reason.get() {
-                            Some(reason) => Self::DispositionError::SessionStopped(reason.clone()),
-                            None => Self::DispositionError::IllegalState, // defensive: no stop reason recorded; failure is link-local
-                        })?;
-                    #[cfg(feature = "transaction")]
-                    crate::transaction::work_dispatched();
+                // A peer-settled delivery needs no writer slot, but still
+                // consumes a local receipt at the same authority checkpoint.
+                if !self
+                    .unsettled
+                    .read()
+                    .as_ref()
+                    .is_some_and(|map| map.contains_key(delivery_info.delivery_tag()))
+                {
+                    return super::submit_work(|| {
+                        self.unsettled.check().map_err(Self::DispositionError::from)
+                    })
+                    .ok_or(Self::DispositionError::IllegalState)?;
                 }
-
-                Ok(())
+                let room = writer.control_room().await.map_err(|_| {
+                    match self.session_stop_reason.get() {
+                        Some(reason) => Self::DispositionError::SessionStopped(reason.clone()),
+                        None => Self::DispositionError::IllegalState,
+                    }
+                })?;
+                super::submit_work(|| {
+                    let previous = self.unsettled.dispose_checked(
+                        &delivery_info,
+                        settled,
+                        disposition.state.as_ref().expect("local disposition state"),
+                        || self.check_control(&disposition),
+                    )?;
+                    if previous.is_some() {
+                        room.send(LinkFrame::Disposition(
+                            disposition,
+                            delivery_info.attachment,
+                        ));
+                        #[cfg(feature = "transaction")]
+                        crate::transaction::work_dispatched();
+                    }
+                    Ok(())
+                })
+                .ok_or(Self::DispositionError::IllegalState)?
             })
             .await?
     }

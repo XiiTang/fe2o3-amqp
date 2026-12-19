@@ -165,6 +165,7 @@ impl Builder {
     ) -> Session {
         Session {
             outgoing_channel,
+            session_route: None,
             session_stop_reason: Arc::new(OnceLock::new()),
             unsettled_capacity_reporter: self.unsettled_capacity_reporter,
             result_reporter: self.result_reporter,

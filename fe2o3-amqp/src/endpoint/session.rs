@@ -78,6 +78,11 @@ pub(crate) trait Session {
         self.deallocate_link(attachment)
     }
 
+    fn bind_writer(
+        &mut self,
+        route: Option<std::sync::Weak<tokio::sync::mpsc::Sender<SessionFrame>>>,
+    );
+
     fn on_incoming_begin(
         &mut self,
         channel: IncomingChannel,
@@ -178,7 +183,7 @@ pub(crate) trait Session {
         &mut self,
         disposition: Disposition,
         attachment: Option<AttachmentId>,
-    ) -> Result<SessionFrame, Self::Error>;
+    ) -> Result<Option<SessionFrame>, Self::Error>;
 
     /// Send a detach frame out and release the link's bookkeeping.
     ///

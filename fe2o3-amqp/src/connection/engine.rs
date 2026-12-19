@@ -390,9 +390,7 @@ where
                     ConnectionState::CloseReceived
                 ) {
                     self.outgoing_session_frames.close();
-                    while let Some(frame) = self.outgoing_session_frames.recv().await {
-                        self.on_outgoing_session_frames(frame).await?;
-                    }
+                    while self.outgoing_session_frames.try_recv().is_ok() {}
 
                     self.connection
                         .send_close(&mut self.transport, None)
@@ -474,17 +472,27 @@ where
         frame: SessionFrame,
     ) -> Result<Running, ConnectionInnerError> {
         match self.connection.local_state() {
-            // The drain during the close exchange runs while the state is
-            // `CloseReceived`; the buffered frames are flushed as part of
-            // closing the connection.
-            ConnectionState::Opened | ConnectionState::CloseReceived => {}
+            ConnectionState::Opened => {}
+            ConnectionState::CloseReceived => return Ok(Running::Continue),
             _ => return Err(ConnectionInnerError::IllegalState),
         }
 
+        if frame
+            .session_route
+            .as_ref()
+            .is_some_and(|route| route.upgrade().is_none())
+            || frame
+                .detached
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Ok(Running::Continue);
+        }
         let SessionFrame {
             channel,
             body,
             queue_slot: _queue_slot,
+            ..
         } = frame;
         let channel = OutgoingChannel(channel);
         let frame = match body {
@@ -1152,6 +1160,98 @@ mod incoming_tests {
     /// The real Close control closes outbound admission before writing Close.
     /// Its receipt by the peer gates already-in-flight session input: it must
     /// still reach the original relay, without any frame following our Close.
+    #[tokio::test]
+    async fn writer_cutoff_drops_queued_attach_but_sends_the_terminal_reply() {
+        use crate::endpoint::Session as _;
+        use fe2o3_amqp_types::{
+            definitions::Role,
+            performatives::{Attach, End},
+            states::SessionState,
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for close in [false, true] {
+                let mut connection = Connection::new(ConnectionState::Opened, test_open());
+                let (to_session, mut session) = mpsc::channel(8);
+                let outgoing_channel = connection.allocate_session(to_session).unwrap();
+                let (io, peer_io) = tokio::io::duplex(4096);
+                let mut peer = Transport::<_, Frame>::bind(peer_io, 4096, None);
+                let (_control, controls) = mpsc::channel(1);
+                let (out, outgoing) = mpsc::channel(1);
+                let mut engine = ConnectionEngine {
+                    transport: Transport::bind(io, 4096, None),
+                    connection,
+                    control: controls,
+                    outgoing_session_frames: outgoing,
+                    heartbeat: HeartBeat::never(),
+                    write_pending: false,
+                    retired_allocations: Default::default(),
+                };
+
+                engine
+                    .on_incoming(Frame::new(
+                        3u16,
+                        FrameBody::Begin(begin_for(outgoing_channel.0)),
+                    ))
+                    .await
+                    .unwrap();
+                let mut native = crate::Session::builder().into_session(
+                    outgoing_channel,
+                    SessionState::Mapped,
+                    Default::default(),
+                );
+                native.bind_writer(session.recv().await.unwrap().session_route);
+                let queued = native
+                    .on_outgoing_attach(Attach {
+                        name: "crossing-attach".into(),
+                        handle: 0.into(),
+                        role: Role::Receiver,
+                        snd_settle_mode: Default::default(),
+                        rcv_settle_mode: Default::default(),
+                        source: None,
+                        target: None,
+                        unsettled: None,
+                        incomplete_unsettled: false,
+                        initial_delivery_count: None,
+                        max_message_size: None,
+                        offered_capabilities: None,
+                        desired_capabilities: None,
+                        properties: None,
+                    })
+                    .unwrap();
+                if close {
+                    out.try_send(queued).unwrap();
+                    assert!(matches!(
+                        engine
+                            .on_incoming(Frame::new(0u16, FrameBody::Close(Close { error: None })))
+                            .await,
+                        Err(ConnectionInnerError::RemoteClosed)
+                    ));
+                    assert!(matches!(
+                        peer.next().await.unwrap().unwrap().body,
+                        FrameBody::Close(_)
+                    ));
+                } else {
+                    engine
+                        .on_incoming(Frame::new(3u16, FrameBody::End(End { error: None })))
+                        .await
+                        .unwrap();
+                    engine.on_outgoing_session_frames(queued).await.unwrap();
+                    assert!(!engine.write_pending);
+                    native.send_end(&out, None).await.unwrap();
+                    let reply = engine.outgoing_session_frames.recv().await.unwrap();
+                    engine.on_outgoing_session_frames(reply).await.unwrap();
+                    engine.transport.flush().await.unwrap();
+                    assert!(matches!(
+                        peer.next().await.unwrap().unwrap().body,
+                        FrameBody::End(_)
+                    ));
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_local_close_keeps_crossing_session_frames_without_later_output() {
         use fe2o3_amqp_types::{

@@ -299,6 +299,7 @@ where
                 Registration::None => {}
             }
         }
+        let mut payload = Some(first_payload);
         let delivery_tag = loop {
             // Only pending credit/queue waits are cap-interruptible. Once the
             // final handoff succeeds, send_new_payload must return its outcome
@@ -316,7 +317,7 @@ where
                             frame = detached.as_mut() => { // cancel safe
                                 Err(self.interrupted(Stopped::Detached(frame)))
                             }
-                            room = writer.reserve(first_payload.len()) => { // cancel safe
+                            room = writer.reserve(payload.as_ref().unwrap().len()) => { // cancel safe
                                 room.map_err(|_| stopped(&self.session_stop_reason))
                             }
                         }
@@ -343,37 +344,44 @@ where
                     Registration::None => {}
                 }
             }
-            let room = room.admit_first(&first)?;
-            let Some(tag) = self.flow_state.try_consume(1) else {
-                // A drain took the credit while the frame waited for room.
+            let committed = super::submit_work(|| -> Result<_, LinkStateError> {
+                let room = room.admit_first(&first)?;
+                let Some(tag) = self.flow_state.try_consume(1) else {
+                    // A drain took the credit while the frame waited for room.
+                    return Ok(None);
+                };
+                let delivery_tag = DeliveryTag::from(tag);
+                first.delivery_tag = Some(delivery_tag.clone());
+                let unsettled = match std::mem::replace(&mut registration, Registration::None) {
+                    Registration::New(unsettled) => Some(unsettled),
+                    Registration::Move(old) => open.as_mut().and_then(|open| open.withdraw(&old)),
+                    Registration::None => None,
+                };
+                if let (Some(open), Some(unsettled)) = (open.as_mut(), unsettled) {
+                    // Registered before the hand-over: the session may settle the
+                    // delivery before this task resumes.
+                    open.register(delivery_tag.clone(), unsettled)?;
+                }
+                room.send(LinkFrame::Transfer {
+                    window_slot: None,
+                    queue_slot: None,
+                    input_handle: input_handle.clone(),
+                    attachment: attachment.id,
+                    performative: first.clone(),
+                    payload: payload.take().unwrap(),
+                });
+                #[cfg(feature = "transaction")]
+                crate::transaction::work_dispatched();
+                #[cfg(feature = "transaction")]
+                if let Some(tracker) = tracking {
+                    tracker.first_admitted(attachment.id);
+                }
+                Ok(Some(delivery_tag))
+            })
+            .ok_or(LinkStateError::IllegalState)??;
+            let Some(delivery_tag) = committed else {
                 continue;
             };
-            let delivery_tag = DeliveryTag::from(tag);
-            first.delivery_tag = Some(delivery_tag.clone());
-            let unsettled = match std::mem::replace(&mut registration, Registration::None) {
-                Registration::New(unsettled) => Some(unsettled),
-                Registration::Move(old) => open.as_mut().and_then(|open| open.withdraw(&old)),
-                Registration::None => None,
-            };
-            if let (Some(open), Some(unsettled)) = (open.as_mut(), unsettled) {
-                // Registered before the hand-over: the session may settle the
-                // delivery before this task resumes.
-                open.register(delivery_tag.clone(), unsettled)?;
-            }
-            room.send(LinkFrame::Transfer {
-                window_slot: None,
-                queue_slot: None,
-                input_handle: input_handle.clone(),
-                attachment: attachment.id,
-                performative: first,
-                payload: first_payload,
-            });
-            #[cfg(feature = "transaction")]
-            crate::transaction::work_dispatched();
-            #[cfg(feature = "transaction")]
-            if let Some(tracker) = tracking {
-                tracker.first_admitted(attachment.id);
-            }
             drop(open);
             break delivery_tag;
         };
@@ -430,7 +438,7 @@ where
                     };
                 }
             };
-            room.send(frame);
+            super::submit_work(|| room.send(frame)).ok_or(LinkStateError::IllegalState)?;
             if let Some(dispatched) = dispatched {
                 dispatched.store(true, Ordering::Release);
             }

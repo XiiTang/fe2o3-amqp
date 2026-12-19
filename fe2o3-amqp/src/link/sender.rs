@@ -2747,6 +2747,48 @@ mod tests {
     /// A drain that takes the credit while the first frame waits for queue room leaves the send
     /// waiting for new credit: it never goes out on credit it no longer has.
     #[tokio::test]
+    async fn submission_checks_first_and_continuation_after_reservation() {
+        for allow in [0, 1] {
+            let mut inner = credited_sender(512);
+            let (tx, mut frames) = mpsc::channel(8);
+            let writer = tx.into();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = calls.clone();
+            let send = inner.link.send_payload(
+                &writer,
+                std::future::pending(),
+                Payload::from(vec![1; 1024]),
+                0,
+                Some(true),
+                None,
+                false,
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::link::with_submission(
+                    move |commit| {
+                        if seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < allow {
+                            commit();
+                        }
+                    },
+                    send,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_err());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), allow + 1);
+            assert_eq!(frames.len(), allow);
+            if allow == 1 {
+                assert!(matches!(
+                    frames.try_recv().unwrap(),
+                    LinkFrame::Transfer { .. }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn credit_drained_while_the_first_frame_waits_for_room_is_not_taken() {
         use crate::{endpoint::LinkFlow, util::Produce};
         let mut inner = credited_sender(4096);

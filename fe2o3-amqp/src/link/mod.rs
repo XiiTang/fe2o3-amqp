@@ -1928,3 +1928,29 @@ mod detach_admission_tests {
 #[cfg(test)]
 #[path = "../../tests/support/detached_peer.rs"]
 mod detached_peer;
+
+type Submission = dyn Fn(&mut dyn FnMut()) + Send + Sync;
+tokio::task_local! {
+    static SUBMISSION: Arc<Submission>;
+}
+
+/// Run a link operation with the caller's synchronous authority check at each
+/// native handoff. The callback invokes the commit once or refuses by returning.
+pub async fn with_submission<F: std::future::Future>(
+    submit: impl Fn(&mut dyn FnMut()) + Send + Sync + 'static,
+    work: F,
+) -> F::Output {
+    SUBMISSION.scope(Arc::new(submit), work).await
+}
+
+fn submit_work<R>(commit: impl FnOnce() -> R) -> Option<R> {
+    match SUBMISSION.try_with(Arc::clone) {
+        Ok(submit) => {
+            let mut commit = Some(commit);
+            let mut result = None;
+            submit(&mut || result = Some(commit.take().expect("one native submission")()));
+            result
+        }
+        Err(_) => Some(commit()),
+    }
+}

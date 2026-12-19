@@ -708,7 +708,8 @@ impl endpoint::Connection for Connection {
         match self.on_incoming_begin_inner(channel, &begin)? {
             Some(relay) => {
                 // forward begin to session
-                let sframe = SessionFrame::new(channel.0, SessionFrameBody::Begin(begin));
+                let mut sframe = SessionFrame::new(channel.0, SessionFrameBody::Begin(begin));
+                sframe.session_route = Some(Arc::downgrade(relay));
                 // self.send_to_session(session_id, sframe).await?;
                 relay.send(sframe).await?;
                 Ok(())
@@ -894,9 +895,14 @@ impl Connection {
                     .get(outgoing_channel as usize)
                     .ok_or(ConnectionInnerError::NotFound(None))?; // Close with error NotFound
 
-                self.session_by_incoming_channel
-                    .insert(channel, relay.clone());
-                Ok(Some(relay))
+                // Only the peer channel mapping keeps this writer route alive.
+                // The outgoing allocation can survive a peer End.
+                let route = Arc::new(relay.as_ref().clone());
+                Ok(Some(
+                    self.session_by_incoming_channel
+                        .entry(channel)
+                        .or_insert(route),
+                ))
             }
             // This corresponds to remotely initated session
             None => {

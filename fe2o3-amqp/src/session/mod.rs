@@ -434,6 +434,7 @@ pub struct Session {
 
     // local links by output handle, with the attachment each handle is
     // allocated to
+    pub(crate) session_route: Option<std::sync::Weak<tokio::sync::mpsc::Sender<SessionFrame>>>,
     pub(crate) link_name_by_output_handle: Slab<OutputLink>,
     pub(crate) link_by_name: HashMap<(Role, String), Option<LinkRelay<OutputAttachment>>>,
     pub(crate) link_by_input_handle: HashMap<InputHandle, LinkRelay<OutputAttachment>>,
@@ -474,6 +475,7 @@ impl RetiringLink {
 
 #[derive(Debug)]
 pub(crate) struct OutputLink {
+    detached: Arc<std::sync::atomic::AtomicBool>,
     name: (Role, String),
     id: AttachmentId,
 }
@@ -560,6 +562,13 @@ impl Session {
         }
     }
 
+    fn routed_frame(&self, body: SessionFrameBody, link: Option<&OutputLink>) -> SessionFrame {
+        let mut frame = SessionFrame::new(self.outgoing_channel, body);
+        frame.session_route = self.session_route.clone();
+        frame.detached = link.map(|slot| slot.detached.clone());
+        frame
+    }
+
     /// Whether `id` still holds output handle `handle`: the one check every
     /// transfer, link flow and local detach passes before it goes out. Once
     /// the session sends the detach that ends an attachment (its own, or its
@@ -638,11 +647,12 @@ impl Session {
         // endpoint state.
         self.remote_incoming_window = self.remote_incoming_window.saturating_sub(1);
 
+        let slot = &self.link_name_by_output_handle[transfer.handle.0 as usize];
         let body = SessionFrameBody::Transfer {
             performative: transfer,
             payload,
         };
-        let mut frame = SessionFrame::new(self.outgoing_channel, body);
+        let mut frame = self.routed_frame(body, Some(slot));
         frame.queue_slot = queue_slot;
         Ok(Some(frame))
     }
@@ -668,7 +678,7 @@ impl Session {
         };
 
         let body = SessionFrameBody::Flow(flow);
-        SessionFrame::new(self.outgoing_channel, body)
+        self.routed_frame(body, None)
     }
 
     async fn on_incoming_flow_inner(
@@ -933,6 +943,7 @@ impl endpoint::Session for Session {
         };
 
         entry.insert(OutputLink {
+            detached: Default::default(),
             name: link_name.clone(),
             id: attachment.id,
         });
@@ -1017,6 +1028,13 @@ impl endpoint::Session for Session {
         true
     }
 
+    fn bind_writer(
+        &mut self,
+        route: Option<std::sync::Weak<tokio::sync::mpsc::Sender<SessionFrame>>>,
+    ) {
+        self.session_route = route;
+    }
+
     fn on_incoming_begin(
         &mut self,
         channel: IncomingChannel,
@@ -1084,6 +1102,9 @@ impl endpoint::Session for Session {
         flow: Flow,
     ) -> Result<Option<SessionOutgoingItem>, Self::Error> {
         let outgoing_link_flow = self.on_incoming_flow_inner(flow).await?;
+        if !matches!(self.local_state, SessionState::Mapped) {
+            return Ok(None);
+        }
         let outgoing_session_flow = match outgoing_link_flow {
             Some((flow, attachment)) => self.on_outgoing_flow(flow, attachment)?,
             None => None,
@@ -1245,6 +1266,14 @@ impl endpoint::Session for Session {
                 // may reuse, as qpid-proton drops a released link's
                 // deliveries from its session. The link keeps its own
                 // unsettled state for a resume.
+                if let Some(slot) = self
+                    .link_name_by_output_handle
+                    .get(output_handle.handle.0 as usize)
+                    .filter(|slot| slot.id == output_handle.id)
+                {
+                    slot.detached
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 self.retire_attachment_routes(output_handle.id);
                 // If the link is in `close_pending`, this detach answers the
                 // one the link sent itself; otherwise the peer detached the
@@ -1430,14 +1459,16 @@ impl endpoint::Session for Session {
                     &self.connection_stop_reason,
                 ))
             })?;
+        self.remote_incoming_window_exhausted_buffer.clear();
         self.local_state = next_state;
         Ok(())
     }
 
     fn on_outgoing_attach(&mut self, attach: Attach) -> Result<SessionFrame, Self::Error> {
-        let body = SessionFrameBody::Attach(attach);
-        let frame = SessionFrame::new(self.outgoing_channel, body);
-        Ok(frame)
+        let slot = self
+            .link_name_by_output_handle
+            .get(attach.handle.0 as usize);
+        Ok(self.routed_frame(SessionFrameBody::Attach(attach), slot))
     }
 
     fn on_outgoing_flow(
@@ -1464,9 +1495,10 @@ impl endpoint::Session for Session {
             properties: flow.properties,
         };
 
-        let body = SessionFrameBody::Flow(flow);
-        let frame = SessionFrame::new(self.outgoing_channel, body);
-        Ok(Some(frame))
+        let slot = &self.link_name_by_output_handle[flow.handle.as_ref().unwrap().0 as usize];
+        Ok(Some(
+            self.routed_frame(SessionFrameBody::Flow(flow), Some(slot)),
+        ))
     }
 
     /// Slots remain occupied while a frame waits in a link inbox. Consumption
@@ -1553,7 +1585,25 @@ impl endpoint::Session for Session {
         &mut self,
         disposition: Disposition,
         attachment: Option<AttachmentId>,
-    ) -> Result<SessionFrame, Self::Error> {
+    ) -> Result<Option<SessionFrame>, Self::Error> {
+        let slot = if let Some(id) = attachment {
+            let Some((handle, slot)) = self
+                .link_name_by_output_handle
+                .iter()
+                .find(|(_, slot)| slot.id == id)
+            else {
+                return Ok(None);
+            };
+            if !self.is_current_output_attachment(&OutputHandle(handle as u32), id) {
+                return Ok(None);
+            }
+            Some(slot.detached.clone())
+        } else {
+            None
+        };
+        if !matches!(self.local_state, SessionState::Mapped) {
+            return Ok(None);
+        }
         if disposition.settled {
             let peer = match disposition.role {
                 Role::Sender => Role::Receiver,
@@ -1587,9 +1637,9 @@ impl endpoint::Session for Session {
             self.remote_outgoing_window = self.remote_outgoing_window.saturating_add(count);
         }
 
-        let body = SessionFrameBody::Disposition(disposition);
-        let frame = SessionFrame::new(self.outgoing_channel, body);
-        Ok(frame)
+        let mut frame = self.routed_frame(SessionFrameBody::Disposition(disposition), None);
+        frame.detached = slot;
+        Ok(Some(frame))
     }
 
     /// The single outbound path for detach frames (see the trait doc).
@@ -1636,7 +1686,7 @@ impl endpoint::Session for Session {
             self.close_pending.insert(attachment);
         }
         let body = SessionFrameBody::Detach(detach);
-        Some(SessionFrame::new(self.outgoing_channel, body))
+        Some(self.routed_frame(body, None))
     }
 }
 
@@ -1876,8 +1926,9 @@ mod tests {
                 drain: false,
                 properties: None,
             }));
+            let allocation = session.allocate_link("receiver".into(), None).unwrap();
             let relay = LinkRelay::new_receiver(tx, flow, unsettled, ReceiverSettleMode::Second)
-                .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+                .with_output_handle(allocation);
             session.install_relay(InputHandle(0), relay);
             let mut first: Transfer = serde_amqp::from_slice(&[
                 0, 0x53, 0x14, 0xc0, 7, 4, 0x43, 0x43, 0xa0, 1, 0x55, 0x43,

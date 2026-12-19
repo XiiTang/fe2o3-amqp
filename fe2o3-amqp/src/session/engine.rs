@@ -105,6 +105,7 @@ where
                 ));
             }
         };
+        engine.session.bind_writer(frame.session_route.clone());
         let SessionFrame { channel, body, .. } = frame;
         let channel = IncomingChannel(channel);
         let remote_begin = match body {
@@ -241,7 +242,10 @@ where
                     .on_incoming_transfer(performative, payload)
                     .await?
                 {
-                    let frame = self.session.on_outgoing_disposition(disposition, None)?;
+                    let Some(frame) = self.session.on_outgoing_disposition(disposition, None)?
+                    else {
+                        return Ok(Running::Continue);
+                    };
                     self.outgoing.send(frame).await.map_err(|_| {
                         SessionInnerError::ConnectionStopped(connection_stop_reason_or_closed(
                             self.session.connection_stop_reason(),
@@ -264,7 +268,11 @@ where
             SessionFrameBody::Disposition(disposition) => {
                 if let Some(dispositions) = self.session.on_incoming_disposition(disposition)? {
                     for disposition in dispositions {
-                        let mut frame = self.session.on_outgoing_disposition(disposition, None)?;
+                        let Some(mut frame) =
+                            self.session.on_outgoing_disposition(disposition, None)?
+                        else {
+                            continue;
+                        };
                         let SessionFrameBody::Disposition(disposition) = frame.body else {
                             unreachable!("Session produced a settlement echo")
                         };
@@ -289,7 +297,10 @@ where
                 // reply to send back. The reply goes out through the same
                 // path as any other detach, and no answer is expected for it.
                 if let Some((detach, attachment)) = self.session.on_incoming_detach(detach).await? {
-                    if let Some(frame) = self.session.on_outgoing_detach(detach, attachment, false)
+                    if let Some(frame) = self
+                        .session
+                        .on_outgoing_detach(detach, attachment, false)
+                        .filter(|_| matches!(self.session.local_state(), SessionState::Mapped))
                     {
                         self.outgoing.send(frame).await.map_err(|_| {
                             SessionInnerError::ConnectionStopped(connection_stop_reason_or_closed(
@@ -320,11 +331,9 @@ where
                             None => SessionStopReason::RemoteEnded,
                         },
                     });
-                    // if control is closing, finish sending all buffered messages before closing
+                    // Peer End retires queued work. Only our End reply remains due.
                     self.outgoing_link_frames.close();
-                    while let Some(frame) = self.outgoing_link_frames.recv().await {
-                        self.on_outgoing_link_frames(frame).await?;
-                    }
+                    while self.outgoing_link_frames.try_recv().is_ok() {}
 
                     self.session.send_end(&self.outgoing, None).await?;
                 }
@@ -417,7 +426,10 @@ where
                 self.session.retire_link_allocation(&attachment);
             }
             SessionControl::Disposition(disposition) => {
-                let disposition = self.session.on_outgoing_disposition(disposition, None)?;
+                let Some(disposition) = self.session.on_outgoing_disposition(disposition, None)?
+                else {
+                    return Ok(Running::Continue);
+                };
                 self.outgoing
                     .send(disposition)
                     .await
@@ -476,6 +488,9 @@ where
     ) -> Result<Running, SessionInnerError> {
         match self.session.local_state() {
             SessionState::Mapped => {}
+            SessionState::EndSent | SessionState::EndReceived | SessionState::Discarding => {
+                return Ok(Running::Continue)
+            }
             _ => return Err(SessionInnerError::IllegalState), // End session with illegal state
         }
 
@@ -506,9 +521,8 @@ where
             LinkFrame::TransferLimitExceeded { .. } => unreachable!("incoming receiver error"),
             LinkFrame::Disposition(disposition, attachment) => self
                 .session
-                .on_outgoing_disposition(disposition, Some(attachment))
-                .map(SessionOutgoingItem::SingleFrame)
-                .map(Some)?,
+                .on_outgoing_disposition(disposition, Some(attachment))?
+                .map(SessionOutgoingItem::SingleFrame),
             LinkFrame::Detach(detach, attachment) => self
                 .session
                 .on_outgoing_detach(detach, attachment, true)
@@ -1175,6 +1189,7 @@ mod detached_attachment_tests {
 
     #[derive(Clone, Copy, Debug)]
     enum Stale {
+        Disposition,
         Transfer,
         Flow,
         Detach,
@@ -1694,6 +1709,17 @@ mod detached_attachment_tests {
     }
     fn stale(kind: Stale, attachment: AttachmentId, permit: &Arc<Semaphore>) -> LinkFrame {
         match kind {
+            Stale::Disposition => LinkFrame::Disposition(
+                fe2o3_amqp_types::performatives::Disposition {
+                    role: fe2o3_amqp_types::definitions::Role::Receiver,
+                    first: 1,
+                    last: None,
+                    settled: true,
+                    state: Some(fe2o3_amqp_types::messaging::Accepted {}.into()),
+                    batchable: false,
+                },
+                attachment,
+            ),
             Stale::Transfer => transfer(attachment, 1, permit),
             Stale::Flow => LinkFrame::Flow(
                 LinkFlow {
@@ -1714,121 +1740,173 @@ mod detached_attachment_tests {
         }
     }
     #[tokio::test]
-    async fn a_frame_of_an_attachment_the_peer_detached_is_not_written_after_the_reply() {
-        for kind in [Stale::Transfer, Stale::Flow, Stale::Detach] {
-            for path in [
-                Path::Direct,
-                Path::ZeroWindowReplay,
-                Path::EndDrain,
-                Path::HandleReused,
-            ] {
-                if path == Path::ZeroWindowReplay && !matches!(kind, Stale::Transfer) {
-                    // Only transfers wait for the peer's window.
-                    continue;
-                }
-                let case = format!("{kind:?} {path:?}");
+    async fn session_cutoff_releases_buffered_and_queued_transfers() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for local in [true, false] {
                 let mut h = harness();
-                let permits = Arc::new(Semaphore::new(1));
-                let a = h.attach("A");
-                if path == Path::ZeroWindowReplay {
+                let link = h.attach("held");
+                let room = Arc::new(Semaphore::new(1));
+                let before = h.engine.session.next_outgoing_id;
+                if local {
                     h.engine.session.remote_incoming_window = 0;
-                    h.handle(stale(kind, a.id, &permits)).await;
-                    assert_eq!(
-                        h.engine
-                            .session
-                            .remote_incoming_window_exhausted_buffer
-                            .len(),
-                        1,
-                        "{case}"
-                    );
+                    h.handle(transfer(link.id, 1, &room)).await;
+                    assert_eq!(room.available_permits(), 0);
+                    h.engine
+                        .on_control(SessionControl::End(None))
+                        .await
+                        .unwrap();
+                    h.peer_opens_window().await;
+                    h.peer_detaches().await;
+                } else {
+                    h.link_frames.try_send(transfer(link.id, 1, &room)).unwrap();
+                    let end = SessionFrameBody::End(End { error: None });
+                    let _ = h.engine.on_incoming(SessionFrame::new(0u16, end)).await;
                 }
-                h.peer_detaches().await;
-                assert!(
-                    matches!(
-                        h.written.try_recv().unwrap().body,
-                        SessionFrameBody::Detach(_)
-                    ),
-                    "{case}: the reply"
-                );
-                let next_outgoing_id = h.engine.session.next_outgoing_id;
-                let b = (path == Path::HandleReused).then(|| h.attach("B"));
-                if let Some(b) = &b {
-                    assert_eq!(b.handle, a.handle, "{case}: B reuses A's handle");
-                }
-                match path {
-                    Path::Direct | Path::HandleReused => {
-                        h.handle(stale(kind, a.id, &permits)).await
+                assert_eq!(room.available_permits(), 1);
+                assert_eq!(before, h.engine.session.next_outgoing_id);
+                assert!(matches!(
+                    h.written.try_recv().unwrap().body,
+                    SessionFrameBody::End(_)
+                ));
+                assert!(h.written.try_recv().is_err());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_frame_of_an_attachment_the_peer_detached_is_not_written_after_the_reply() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for kind in [
+                Stale::Transfer,
+                Stale::Flow,
+                Stale::Detach,
+                Stale::Disposition,
+            ] {
+                for path in [
+                    Path::Direct,
+                    Path::ZeroWindowReplay,
+                    Path::EndDrain,
+                    Path::HandleReused,
+                ] {
+                    if path == Path::ZeroWindowReplay && !matches!(kind, Stale::Transfer) {
+                        // Only transfers wait for the peer's window.
+                        continue;
                     }
-                    Path::ZeroWindowReplay => h.peer_opens_window().await,
-                    Path::EndDrain => {
-                        h.link_frames
-                            .send(stale(kind, a.id, &permits))
-                            .await
-                            .unwrap();
-                        h.engine
-                            .on_control(SessionControl::End(None))
-                            .await
-                            .unwrap();
-                        assert!(
-                            matches!(h.written.try_recv().unwrap().body, SessionFrameBody::End(_)),
-                            "{case}: End follows the reply"
+                    let case = format!("{kind:?} {path:?}");
+                    let mut h = harness();
+                    let permits = Arc::new(Semaphore::new(1));
+                    let a = h.attach("A");
+                    if path == Path::ZeroWindowReplay {
+                        h.engine.session.remote_incoming_window = 0;
+                        h.handle(stale(kind, a.id, &permits)).await;
+                        assert_eq!(
+                            h.engine
+                                .session
+                                .remote_incoming_window_exhausted_buffer
+                                .len(),
+                            1,
+                            "{case}"
                         );
                     }
-                }
-                let window = h.engine.session.remote_incoming_window;
-                match h.written.try_recv() {
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                    Ok(frame) => panic!("{case}: wrote {:?}", frame.body),
-                    Err(error) => panic!("{case}: {error:?}"),
-                }
-                assert_eq!(
-                    h.engine.session.next_outgoing_id, next_outgoing_id,
-                    "{case}: no transfer-id taken"
-                );
-                assert_eq!(window, 8, "{case}: the peer's window is unchanged");
-                assert!(h.engine.session.delivery_tag_by_id.is_empty(), "{case}");
-                assert!(
-                    h.engine
-                        .session
-                        .remote_incoming_window_exhausted_buffer
-                        .is_empty(),
-                    "{case}"
-                );
-                assert!(h.engine.session.close_pending.is_empty(), "{case}");
-                assert_eq!(
-                    permits.available_permits(),
-                    1,
-                    "{case}: queue room released"
-                );
-                if let Some(b) = b {
-                    // B still holds the handle and its own frames go out.
-                    assert!(h
-                        .engine
-                        .session
-                        .is_current_output_attachment(&b.handle, b.id));
-                    h.handle(transfer(b.id, 2, &permits)).await;
-                    let SessionFrameBody::Transfer { performative, .. } =
-                        h.written.try_recv().unwrap().body
-                    else {
-                        panic!("{case}: B's transfer")
-                    };
-                    assert_eq!(performative.delivery_id, Some(next_outgoing_id), "{case}");
-                    assert_eq!(h.engine.session.delivery_tag_by_id.len(), 1, "{case}");
-                    let flow = LinkFlow {
-                        handle: b.handle.clone().into(),
-                        ..Default::default()
-                    };
-                    h.handle(LinkFrame::Flow(flow, b.id)).await;
+                    h.peer_detaches().await;
                     assert!(
                         matches!(
                             h.written.try_recv().unwrap().body,
-                            SessionFrameBody::Flow(_)
+                            SessionFrameBody::Detach(_)
                         ),
-                        "{case}: B's flow"
+                        "{case}: the reply"
                     );
+                    let next_outgoing_id = h.engine.session.next_outgoing_id;
+                    let peer_window = h.engine.session.remote_outgoing_window;
+                    let b = (path == Path::HandleReused).then(|| h.attach("B"));
+                    if let Some(b) = &b {
+                        assert_eq!(b.handle, a.handle, "{case}: B reuses A's handle");
+                    }
+                    match path {
+                        Path::Direct | Path::HandleReused => {
+                            h.handle(stale(kind, a.id, &permits)).await
+                        }
+                        Path::ZeroWindowReplay => h.peer_opens_window().await,
+                        Path::EndDrain => {
+                            h.link_frames
+                                .send(stale(kind, a.id, &permits))
+                                .await
+                                .unwrap();
+                            h.engine
+                                .on_control(SessionControl::End(None))
+                                .await
+                                .unwrap();
+                            assert!(
+                                matches!(
+                                    h.written.try_recv().unwrap().body,
+                                    SessionFrameBody::End(_)
+                                ),
+                                "{case}: End follows the reply"
+                            );
+                        }
+                    }
+                    if matches!(kind, Stale::Disposition) {
+                        assert_eq!(peer_window, h.engine.session.remote_outgoing_window);
+                    }
+                    let window = h.engine.session.remote_incoming_window;
+                    match h.written.try_recv() {
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Ok(frame) => panic!("{case}: wrote {:?}", frame.body),
+                        Err(error) => panic!("{case}: {error:?}"),
+                    }
+                    assert_eq!(
+                        h.engine.session.next_outgoing_id, next_outgoing_id,
+                        "{case}: no transfer-id taken"
+                    );
+                    assert_eq!(window, 8, "{case}: the peer's window is unchanged");
+                    assert!(h.engine.session.delivery_tag_by_id.is_empty(), "{case}");
+                    assert!(
+                        h.engine
+                            .session
+                            .remote_incoming_window_exhausted_buffer
+                            .is_empty(),
+                        "{case}"
+                    );
+                    assert!(h.engine.session.close_pending.is_empty(), "{case}");
+                    assert_eq!(
+                        permits.available_permits(),
+                        1,
+                        "{case}: queue room released"
+                    );
+                    if let Some(b) = b {
+                        // B still holds the handle and its own frames go out.
+                        assert!(h
+                            .engine
+                            .session
+                            .is_current_output_attachment(&b.handle, b.id));
+                        h.handle(transfer(b.id, 2, &permits)).await;
+                        let SessionFrameBody::Transfer { performative, .. } =
+                            h.written.try_recv().unwrap().body
+                        else {
+                            panic!("{case}: B's transfer")
+                        };
+                        assert_eq!(performative.delivery_id, Some(next_outgoing_id), "{case}");
+                        assert_eq!(h.engine.session.delivery_tag_by_id.len(), 1, "{case}");
+                        let flow = LinkFlow {
+                            handle: b.handle.clone().into(),
+                            ..Default::default()
+                        };
+                        h.handle(LinkFrame::Flow(flow, b.id)).await;
+                        assert!(
+                            matches!(
+                                h.written.try_recv().unwrap().body,
+                                SessionFrameBody::Flow(_)
+                            ),
+                            "{case}: B's flow"
+                        );
+                    }
                 }
             }
-        }
+        })
+        .await
+        .unwrap();
     }
 }
 

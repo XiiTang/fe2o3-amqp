@@ -19,6 +19,8 @@ pub(crate) enum SessionOutgoingItem {
 /// a Session endpoint.
 #[derive(Debug)]
 pub(crate) struct SessionFrame {
+    pub session_route: Option<std::sync::Weak<tokio::sync::mpsc::Sender<SessionFrame>>>,
+    pub detached: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub channel: u16, // outgoing/local channel number
     pub body: SessionFrameBody,
     pub queue_slot: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -27,6 +29,8 @@ pub(crate) struct SessionFrame {
 impl SessionFrame {
     pub fn new(channel: impl Into<u16>, body: SessionFrameBody) -> Self {
         Self {
+            session_route: None,
+            detached: None,
             channel: channel.into(),
             body,
             queue_slot: None,

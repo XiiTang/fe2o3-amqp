@@ -2358,14 +2358,15 @@ where
     /// This is cancel safe as internanlly it only `.await` on sending over `tokio::mpsc::Sender`
     #[inline]
     pub async fn set_credit(&mut self, credit: SequenceNo) -> Result<(), IllegalLinkStateError> {
+        self.link
+            .send_flow(&self.outgoing, Some(credit), Some(false), false, false)
+            .await?;
         self.processed.store(0, Ordering::Release);
         if let CreditMode::Auto(_) = self.credit_mode {
             self.credit_mode = CreditMode::Auto(credit)
         }
 
-        self.link
-            .send_flow(&self.outgoing, Some(credit), Some(false), false, false)
-            .await // cancel safe
+        Ok(())
     }
 
     /// This is cancel safe because all internal `.await` points are cancel safe
@@ -2426,17 +2427,15 @@ where
     #[inline]
     pub async fn drain(&mut self) -> Result<(), DispositionError> {
         self.link.unsettled().check()?;
-        self.processed.store(0, Ordering::Release);
-
-        // Return if already draining
         if self.link.flow_state().drain() {
-            return Ok(());
+            super::submit_work(|| ()).ok_or(DispositionError::IllegalState)?;
+        } else {
+            self.link
+                .send_flow(&self.outgoing, None, Some(true), false, false)
+                .await?;
         }
-
-        // Send a flow with Drain set to true
-        self.link
-            .send_flow(&self.outgoing, None, Some(true), false, false)
-            .await
+        self.processed.store(0, Ordering::Release);
+        Ok(())
     }
 
     /// Send the properties of the link via a Flow frame
@@ -6081,6 +6080,62 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn submission_checks_controls_before_mutating_the_receipt_or_credit() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut inner, _session, _original, _incoming) =
+                make_receiver_inner_with_channels(4096);
+            let store = capped_recovery_store();
+            let info = make_delivery_info(1, vec![1]);
+            store
+                .update(&vec![1].into(), |entry| {
+                    entry.info = Some(info.clone());
+                    entry.received = true;
+                })
+                .unwrap();
+            inner.link.unsettled = store.clone();
+            inner.credit_mode = CreditMode::Manual;
+            let (tx, mut frames) = mpsc::channel(1);
+            inner.outgoing = tx.into();
+            inner.processed.store(7, Ordering::Release);
+            crate::link::with_submission(|_| {}, async {
+                assert!(inner.set_credit(4).await.is_err());
+                assert!(inner.drain().await.is_err());
+                assert!(!inner.link.flow_state().drain());
+                assert!(inner
+                    .dispose(info.clone(), Some(true), Accepted {}.into())
+                    .await
+                    .is_err());
+                assert!(inner
+                    .dispose(
+                        make_delivery_info(2, vec![2]),
+                        Some(true),
+                        Accepted {}.into()
+                    )
+                    .await
+                    .is_err());
+            })
+            .await;
+            assert_eq!(inner.processed.load(Ordering::Acquire), 7);
+            assert!(frames.try_recv().is_err());
+            inner.drain().await.unwrap();
+            assert!(matches!(frames.try_recv(), Ok(LinkFrame::Flow(_, _))));
+            assert!(crate::link::with_submission(|_| {}, inner.drain())
+                .await
+                .is_err());
+            inner
+                .dispose(info, Some(true), Accepted {}.into())
+                .await
+                .unwrap();
+            assert!(matches!(
+                frames.try_recv(),
+                Ok(LinkFrame::Disposition(_, _))
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn cap_control_receiver_flow_drain_and_settlement_waits() {
         let mut observed = Vec::new();

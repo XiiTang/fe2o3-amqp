@@ -1867,3 +1867,14 @@ Boundless's controller tests.
 The Boundless sender close path can lose its waiter after dispatch.
 borrowed_detach_resumes_after_dispatch_without_replaying_detach cancels
 at the observed frame with time paused and checks the reply and frame count.
+
+## Local submission and forwarding at End
+
+Boundless sends, transaction controls and receiver commands use
+link::with_submission to check their original authority after reserving
+queue space, including each continuation and local no-frame success.
+Upstream has no caller claim book. Session and connection writers retire
+frames after peer teardown and preserve the FIFO before local End.
+See go-amqp 50f41d03 session.go:385–397,623–641 for crossing input.
+Covered by submission_checks, session_cutoff, writer_cutoff and the
+detached attachment tests.

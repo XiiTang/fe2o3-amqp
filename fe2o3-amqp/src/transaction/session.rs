@@ -297,6 +297,13 @@ where
         self.session.retire_link_allocation(attachment)
     }
 
+    fn bind_writer(
+        &mut self,
+        route: Option<std::sync::Weak<tokio::sync::mpsc::Sender<SessionFrame>>>,
+    ) {
+        self.session.bind_writer(route);
+    }
+
     fn on_incoming_begin(
         &mut self,
         channel: IncomingChannel,
@@ -444,7 +451,7 @@ where
         &mut self,
         disposition: Disposition,
         attachment: Option<AttachmentId>,
-    ) -> Result<SessionFrame, Self::Error> {
+    ) -> Result<Option<SessionFrame>, Self::Error> {
         self.session
             .on_outgoing_disposition(disposition, attachment)
     }

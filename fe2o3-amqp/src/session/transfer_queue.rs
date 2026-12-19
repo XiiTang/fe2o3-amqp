@@ -177,6 +177,10 @@ impl Sender {
             slot.send(frame);
         })
     }
+    pub(crate) async fn control_room(&self) -> Result<mpsc::Permit<'_, LinkFrame>, Refused> {
+        self.tx.reserve().await.map_err(|_| Refused)
+    }
+
     pub(crate) fn routes(&self) -> Routes {
         self.routes.clone()
     }

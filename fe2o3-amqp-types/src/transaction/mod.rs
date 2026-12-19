@@ -151,7 +151,7 @@ pub struct Discharge {
 
 /// 4.5.4 Transaction ID
 /// <type name="transaction-id" class="restricted" source="binary" provides="txn-id"/>
-/// A transaction-id can be up to 32 octets of binary data.
+/// The controller preserves the coordinator’s nonempty binary ID verbatim.
 pub type TransactionId = Binary;
 
 /// 4.5.5 Declared

@@ -1850,10 +1850,13 @@ Covered by missing_filter_closes_attached_link.
 ## Transaction identifiers
 
 Keep the posting transaction ID through DeliveryFut and require it in the
-Post conversion before projecting an outcome (AMQP 4.4.1). At both Declare
-entry points preserve the tracked reply but never construct a transaction
-that would echo an ID longer than 32 bytes (4.5.4), even on drop.
-Covered by post_correlation and grant_length in fe2o3-amqp.
+Post conversion before projecting an outcome (AMQP 4.4.1). Both Declare
+paths retain the reply and refuse an empty ID before work or cleanup.
+Treat nonempty IDs as opaque so Artemis can use its UUID strings.
+Upstream accepts any Declared value. Boundless transaction.rs::finish_control
+uses usable_grant to apply the same empty-ID check to tracked replies.
+Covered by post_correlation and empty_transaction_id_cannot_authorize_work
+in fe2o3-amqp and the Boundless Artemis transaction tests.
 
 track_work observes the first session queue handoff of a Post or retirement
 so local refusals do not consume multi-session participation. Exercised in

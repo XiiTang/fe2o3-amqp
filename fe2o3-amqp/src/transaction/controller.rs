@@ -211,10 +211,10 @@ pub(crate) async fn declare_on_link(
     grant(outcome.ok_or(ControllerSendError::NonTerminalDeliveryState)?)
 }
 
-// The tracker retains the actual reply. Never create an owner whose cleanup
-// would have to echo an illegal transaction-id (AMQP 4.5.4).
-/// Whether this Declare reply can supply the ID for outgoing work.
-pub fn usable_grant(value: &Declared) -> bool { value.txn_id.len() <= 32 }
+/// Keep the tracked reply even when its empty ID cannot authorize work or cleanup.
+pub fn usable_grant(value: &Declared) -> bool {
+    !value.txn_id.is_empty()
+}
 
 fn grant(state: DeliveryState) -> Result<Declared, ControllerSendError> {
     match state {
@@ -225,10 +225,11 @@ fn grant(state: DeliveryState) -> Result<Declared, ControllerSendError> {
 }
 
 #[test]
-fn grant_length() {
-    let reply = |n| DeliveryState::Declared(Declared {txn_id: vec![0;n].into()});
-    assert_eq!(grant(reply(32)).unwrap().txn_id.len(),32);
-    assert!(matches!(grant(reply(33)),Err(ControllerSendError::IllegalDeliveryState)));
+fn empty_transaction_id_cannot_authorize_work() {
+    let reply = DeliveryState::Declared(Declared {
+        txn_id: Vec::new().into(),
+    });
+    assert!(matches!(grant(reply), Err(ControllerSendError::IllegalDeliveryState)));
 }
 
 /// Send a discharge message on the control link.

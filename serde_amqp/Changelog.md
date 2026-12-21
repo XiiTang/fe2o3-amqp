@@ -5,6 +5,8 @@
 1. Fixed panics and length wrapping when deserializing malformed `list`/`map`/
    `array` encodings. Wire-declared sizes and counts are now checked and return
    `Error::InvalidLength` instead of overflowing (issue #427).
+2. Fixed the length of a `string` in an `array`: it is now the UTF-8 byte length, not the
+   character count, so arrays of non-ASCII strings encode correctly.
 
 ## 0.18.0
 

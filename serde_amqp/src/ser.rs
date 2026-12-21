@@ -478,7 +478,7 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
                 None => {
                     // A string represents a sequence of Unicode characters
                     // as defined by the Unicode V6.0.0 standard [UNICODE6].
-                    let l = v.chars().count();
+                    let l = v.len();
 
                     let code = [EncodingCodes::Str32 as u8];
                     let width: [u8; 4] = (l as u32).to_be_bytes();
@@ -502,7 +502,7 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
                 None => {
                     // A string represents a sequence of Unicode characters
                     // as defined by the Unicode V6.0.0 standard [UNICODE6].
-                    let l = v.chars().count();
+                    let l = v.len();
 
                     let width: [u8; 4] = (l as u32).to_be_bytes();
                     self.writer.write_all(&width)?;
@@ -2010,6 +2010,46 @@ mod test {
         ];
         expected.append(&mut (0..254).collect());
         assert_eq_on_serialized_vs_expected(val, &expected);
+    }
+
+    #[test]
+    fn test_serialize_array_of_non_ascii_strings() {
+        // The str32 width of each element is its length in UTF-8 bytes
+        let val: Array<String> = Array::from(vec![String::from("é"), String::from("€a")]);
+        let expected = vec![
+            EncodingCodes::Array8 as u8,
+            1 + 1 + 4 + 2 + 4 + 4, // length including one byte on count
+            2,                     // count
+            EncodingCodes::Str32 as u8,
+            0,
+            0,
+            0,
+            2,
+            0xc3,
+            0xa9,
+            0,
+            0,
+            0,
+            4,
+            0xe2,
+            0x82,
+            0xac,
+            b'a',
+        ];
+        assert_eq_on_serialized_vs_expected(&val, &expected);
+        assert_eq!(crate::serialized_size(&val).unwrap(), expected.len());
+        let decoded: Array<String> = crate::from_slice(&expected).unwrap();
+        assert_eq!(decoded, val);
+
+        // Array32 once the elements no longer fit in an Array8
+        let val: Array<String> = Array::from(vec![String::from("ü"); 50]);
+        let serialized = to_vec(&val).unwrap();
+        assert_eq!(serialized[0], EncodingCodes::Array32 as u8);
+        assert_eq!(&serialized[10..16], &[0, 0, 0, 2, 0xc3, 0xbc]);
+        assert_eq!(&serialized[16..22], &[0, 0, 0, 2, 0xc3, 0xbc]);
+        assert_eq!(crate::serialized_size(&val).unwrap(), serialized.len());
+        let decoded: Array<String> = crate::from_slice(&serialized).unwrap();
+        assert_eq!(decoded, val);
     }
 
     #[test]

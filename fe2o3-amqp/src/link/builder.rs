@@ -706,6 +706,7 @@ where
             outgoing,
             incoming: incoming_rx,
             incomplete_transfer: None,
+            self_close: None,
         };
 
         if let CreditMode::Auto(credit) = inner.credit_mode {

@@ -10,6 +10,9 @@ pub use ioread::*;
 mod sliceread;
 pub use sliceread::*;
 
+mod replay;
+pub(crate) use replay::ConstructorReplay;
+
 mod private {
     pub trait Sealed {}
 }
@@ -124,6 +127,30 @@ where
     let len = peek_encoded_len(reader, width)?;
     let bytes = reader.read_bytes(checked_encoded_len(width, len)?)?;
     Ok(bytes)
+}
+
+/// The encoded length of the next value, format code included, or `None` if it
+/// is a described type
+pub(crate) fn peek_primitive_len<'de, R>(reader: &mut R) -> Result<Option<usize>, Error>
+where
+    R: Read<'de>,
+{
+    let code: EncodingCodes = reader
+        .peek()
+        .ok_or_else(|| Error::unexpected_eof("Expecting format code"))
+        .and_then(|code| code.try_into())?;
+
+    let len = match Category::try_from(code) {
+        Ok(Category::Fixed(width)) => width + 1,
+        Ok(Category::Variable(width))
+        | Ok(Category::Compound(width))
+        | Ok(Category::Array(width)) => {
+            let len = peek_encoded_len(reader, width)?;
+            checked_encoded_len(width, len)?
+        }
+        Err(_is_described) => return Ok(None),
+    };
+    Ok(Some(len))
 }
 
 /// Read bytes of a primitive type or calls `op` if the encoded type is a described type

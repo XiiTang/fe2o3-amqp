@@ -5,6 +5,14 @@
 1. Fixed panics and length wrapping when deserializing malformed `list`/`map`/
    `array` encodings. Wire-declared sizes and counts are now checked and return
    `Error::InvalidLength` instead of overflowing (issue #427).
+2. Fixed serializing arrays whose elements are lists, maps, structs or described values. All
+   elements now share the constructor written before the first element. A compound element
+   always uses the 32-bit width, so elements of different sizes no longer disagree with the
+   constructor, and an empty list is not encoded as `list0`. The descriptor is no longer
+   repeated for every element, and the fields of a struct element keep their own
+   constructors. `serialized_size` matches the new encoding. Serializing an array whose
+   elements have different descriptors, or a descriptor on some elements only, now returns an
+   error, since the elements cannot carry their own descriptors.
 
 ## 0.18.0
 

@@ -352,7 +352,12 @@ impl<'a> ser::Serializer for &'a mut SizeSerializer {
         T: serde::Serialize + ?Sized,
     {
         if name == DESCRIPTOR {
-            value.serialize(self).map(|len| len + 1)
+            if !self.is_array_element.writes_constructor() {
+                return Ok(0);
+            }
+            value
+                .serialize(&mut SizeSerializer::new())
+                .map(|len| len + 1)
         } else {
             let mut state = self.serialize_map(Some(1))?;
             state.serialize_entry(&variant_index, value)?;
@@ -488,8 +493,10 @@ impl ser::SerializeSeq for SeqSerializer<'_> {
                 list_size(self.cumulated_size, &self.se.is_array_element)
                     .map_err(|_| Error::too_long())
             }
-            Some(SequenceType::Array) => array_size(self.cumulated_size, &self.se.is_array_element)
-                .map_err(|_| Error::too_long()),
+            Some(SequenceType::Array) => {
+                array_size(self.cumulated_size, self.idx, &self.se.is_array_element)
+                    .map_err(|_| Error::too_long())
+            }
             Some(SequenceType::TransparentVec) => {
                 transparent_vec_size(self.cumulated_size, &self.se.is_array_element)
                     .map_err(|_| Error::too_long())
@@ -498,38 +505,14 @@ impl ser::SerializeSeq for SeqSerializer<'_> {
     }
 }
 
+// Every item of a list or a map writes its own constructor, so the count never
+// exceeds the length and does not affect the width.
 fn list_size(len: usize, is_array_element: &IsArrayElement) -> Result<usize, usize> {
-    match len {
-        0 => Ok(1),
-        1..=U8_MAX_MINUS_1 => match is_array_element {
-            IsArrayElement::False => Ok(1 + 2 + len),
-            IsArrayElement::FirstElement => Ok(1 + 2 + len),
-            IsArrayElement::OtherElement => Ok(2 + len),
-        },
-        U8_MAX..=U32_MAX_MINUS_4 => match is_array_element {
-            IsArrayElement::False => Ok(1 + 4 + 4 + len),
-            IsArrayElement::FirstElement => Ok(1 + 4 + 4 + len),
-            IsArrayElement::OtherElement => Ok(4 + 4 + len),
-        },
-        _ => Err(len),
-    }
+    is_array_element.compound_size(len, 0, true)
 }
 
-fn array_size(len: usize, is_array_element: &IsArrayElement) -> Result<usize, usize> {
-    let out = match len {
-        0..=U8_MAX_MINUS_1 => match is_array_element {
-            IsArrayElement::False => 1 + 2 + len,
-            IsArrayElement::FirstElement => 1 + 2 + len,
-            IsArrayElement::OtherElement => 2 + len,
-        },
-        U8_MAX..=U32_MAX_MINUS_4 => match is_array_element {
-            IsArrayElement::False => 1 + 4 + 4 + len,
-            IsArrayElement::FirstElement => 1 + 4 + 4 + len,
-            IsArrayElement::OtherElement => 4 + 4 + len,
-        },
-        _ => return Err(len),
-    };
-    Ok(out)
+fn array_size(len: usize, count: usize, is_array_element: &IsArrayElement) -> Result<usize, usize> {
+    is_array_element.compound_size(len, count, false)
 }
 
 fn transparent_vec_size(len: usize, _is_array_element: &IsArrayElement) -> Result<usize, usize> {
@@ -626,19 +609,7 @@ impl ser::SerializeMap for MapSerializer<'_> {
 }
 
 fn map_size(len: usize, is_array_element: &IsArrayElement) -> Result<usize, usize> {
-    match len {
-        0..=U8_MAX_MINUS_1 => match is_array_element {
-            IsArrayElement::False => Ok(1 + 2 + len),
-            IsArrayElement::FirstElement => Ok(1 + 2 + len),
-            IsArrayElement::OtherElement => Ok(2 + len),
-        },
-        U8_MAX..=U32_MAX_MINUS_4 => match is_array_element {
-            IsArrayElement::False => Ok(1 + 4 + 4 + len),
-            IsArrayElement::FirstElement => Ok(1 + 4 + 4 + len),
-            IsArrayElement::OtherElement => Ok(4 + 4 + len),
-        },
-        _ => Err(len),
-    }
+    is_array_element.compound_size(len, 0, false)
 }
 
 /// SeqSerializer that calculates the size of serialized data without actually allocating `Vec<u8>`
@@ -678,25 +649,23 @@ impl ser::SerializeTupleStruct for TupleStructSerializer<'_> {
         match self.field_role {
             FieldRole::Descriptor => {
                 self.field_role = FieldRole::Fields;
-                let mut serializer = SizeSerializer::new();
-                self.cumulated_size += value.serialize(&mut serializer)?;
+                self.cumulated_size += value.serialize(&mut *self.se)?;
                 Ok(())
             }
             FieldRole::Fields => match self.se.struct_encoding() {
                 StructEncoding::None => {
                     let mut serializer = SizeSerializer::new();
-                    serializer.is_array_element = self.se.is_array_element.clone();
                     self.cumulated_size += value.serialize(&mut serializer)?;
                     Ok(())
                 }
                 StructEncoding::DescribedList => {
                     let mut serializer = SizeSerializer::new();
-                    serializer.is_array_element = self.se.is_array_element.clone();
                     self.cumulated_size += value.serialize(&mut serializer)?;
                     Ok(())
                 }
                 StructEncoding::DescribedBasic => {
                     let mut serializer = SizeSerializer::new();
+                    serializer.is_array_element = self.se.is_array_element.clone();
                     self.cumulated_size += value.serialize(&mut serializer)?;
                     Ok(())
                 }
@@ -760,7 +729,6 @@ impl ser::SerializeStruct for StructSerializer<'_> {
             match self.se.struct_encoding() {
                 StructEncoding::None => {
                     let mut serializer = SizeSerializer::new();
-                    serializer.is_array_element = self.se.is_array_element.clone();
                     self.cumulated_size += value.serialize(&mut serializer)?;
                     Ok(())
                 }
@@ -777,6 +745,7 @@ impl ser::SerializeStruct for StructSerializer<'_> {
                 }
                 StructEncoding::DescribedBasic => {
                     let mut serializer = SizeSerializer::new();
+                    serializer.is_array_element = self.se.is_array_element.clone();
                     self.cumulated_size += value.serialize(&mut serializer)?;
                     Ok(())
                 }
@@ -840,7 +809,8 @@ impl ser::SerializeTupleVariant for VariantSerializer<'_> {
     fn end(self) -> Result<usize, Error> {
         let mut serializer = SizeSerializer::new();
         let key_len = ser::Serialize::serialize(&self.variant_index, &mut serializer)?;
-        let value_len = list_size(self.cumulated_size, &self.se.is_array_element)
+        // Only the outer map shares the array element constructor
+        let value_len = list_size(self.cumulated_size, &IsArrayElement::False)
             .map_err(|_| Error::too_long())?;
 
         map_size(key_len + value_len, &self.se.is_array_element).map_err(|_| Error::too_long())

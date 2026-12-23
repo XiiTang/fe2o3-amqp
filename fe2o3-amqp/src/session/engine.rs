@@ -169,6 +169,15 @@ where
         &mut self,
         incoming: SessionIncomingItem,
     ) -> Result<Running, SessionInnerError> {
+        // In the DISCARDING state, any incoming frames on the session MUST be
+        // silently discarded until the peer's end frame is received (AMQP 1.0
+        // section 2.5.5).
+        if matches!(self.session.local_state(), SessionState::Discarding)
+            && !matches!(incoming.body, SessionFrameBody::End(_))
+        {
+            return Ok(Running::Continue);
+        }
+
         let SessionFrame { channel, body } = incoming;
         let channel = IncomingChannel(channel);
         match body {
@@ -750,5 +759,151 @@ where
             other => other.map_err(Into::into),
         };
         let _ = tx.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, OnceLock};
+
+    use fe2o3_amqp_types::{
+        definitions::{self, AmqpError, Handle},
+        performatives::{End, Flow},
+    };
+    use tokio::sync::mpsc;
+
+    use super::SessionEngine;
+    use crate::{
+        connection::ConnectionStopReason,
+        control::{ConnectionControl, SessionControl},
+        endpoint::{OutgoingChannel, Session as _},
+        link::LinkFrame,
+        session::{Builder, Session, SessionFrame, SessionFrameBody, SessionState},
+        util::Running,
+    };
+
+    struct Peer {
+        _conn_control: mpsc::Receiver<ConnectionControl>,
+        _control: mpsc::Sender<SessionControl>,
+        _outgoing_link_frames: mpsc::Sender<LinkFrame>,
+        incoming: mpsc::Sender<SessionFrame>,
+        outgoing: mpsc::Receiver<SessionFrame>,
+    }
+
+    fn mapped_engine() -> (SessionEngine<Session>, Peer) {
+        let (conn_control_tx, conn_control_rx) = mpsc::channel(8);
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let (incoming_tx, incoming_rx) = mpsc::channel(8);
+        let (outgoing_tx, outgoing_rx) = mpsc::channel(8);
+        let (link_frames_tx, link_frames_rx) = mpsc::channel(8);
+        let session = Builder::new().into_session(
+            OutgoingChannel(0),
+            SessionState::Mapped,
+            Arc::new(OnceLock::<ConnectionStopReason>::new()),
+        );
+        let engine = SessionEngine {
+            conn_control: conn_control_tx,
+            session,
+            control: control_rx,
+            incoming: incoming_rx,
+            outgoing: outgoing_tx,
+            outgoing_link_frames: link_frames_rx,
+        };
+        let peer = Peer {
+            _conn_control: conn_control_rx,
+            _control: control_tx,
+            _outgoing_link_frames: link_frames_tx,
+            incoming: incoming_tx,
+            outgoing: outgoing_rx,
+        };
+        (engine, peer)
+    }
+
+    fn local_error() -> definitions::Error {
+        definitions::Error::new(AmqpError::InternalError, Some("local".to_string()), None)
+    }
+
+    /// A link flow for a handle that is not attached, which a mapped session
+    /// answers by ending with `unattached-handle`
+    fn unattached_link_flow() -> SessionFrame {
+        let flow = Flow {
+            next_incoming_id: Some(0),
+            incoming_window: 10,
+            next_outgoing_id: 0,
+            outgoing_window: 10,
+            handle: Some(Handle(7)),
+            delivery_count: Some(0),
+            link_credit: Some(10),
+            available: None,
+            drain: false,
+            echo: false,
+            properties: None,
+        };
+        SessionFrame::new(0u16, SessionFrameBody::Flow(flow))
+    }
+
+    fn peer_end() -> SessionFrame {
+        SessionFrame::new(0u16, SessionFrameBody::End(End { error: None }))
+    }
+
+    fn assert_only_local_error_end_sent(peer: &mut Peer) {
+        match peer.outgoing.try_recv() {
+            Ok(SessionFrame {
+                body: SessionFrameBody::End(end),
+                ..
+            }) => assert!(end.error.is_some()),
+            other => panic!("expected an End with an error, got {:?}", other),
+        }
+        assert!(peer.outgoing.try_recv().is_err());
+    }
+
+    /// A frame that arrives after the session sent an End with an error is
+    /// discarded until the peer's End, instead of being handled
+    #[tokio::test]
+    async fn error_end_discards_incoming_frames_until_peer_end() {
+        let (mut engine, mut peer) = mapped_engine();
+        peer.incoming.send(unattached_link_flow()).await.unwrap();
+        peer.incoming.send(peer_end()).await.unwrap();
+
+        let running = engine
+            .end_session(Some(local_error()))
+            .await
+            .expect("the session must wait for the peer's End");
+
+        assert!(matches!(running, Running::Stop));
+        assert!(matches!(
+            engine.session.local_state(),
+            SessionState::Unmapped
+        ));
+        assert_only_local_error_end_sent(&mut peer);
+    }
+
+    /// The same applies when the End with an error is requested through the
+    /// session handle
+    #[tokio::test]
+    async fn end_with_error_control_discards_incoming_frames_until_peer_end() {
+        let (mut engine, mut peer) = mapped_engine();
+        engine
+            .on_control(SessionControl::End(Some(local_error())))
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.session.local_state(),
+            SessionState::Discarding
+        ));
+
+        let running = engine
+            .on_incoming(unattached_link_flow())
+            .await
+            .expect("the frame must be discarded");
+        assert!(matches!(running, Running::Continue));
+
+        let running = engine.on_incoming(peer_end()).await.unwrap();
+        assert!(matches!(running, Running::Stop));
+        assert!(matches!(
+            engine.session.local_state(),
+            SessionState::Unmapped
+        ));
+        assert_only_local_error_end_sent(&mut peer);
     }
 }

@@ -280,7 +280,19 @@ impl<T> BodySection for Body<T> {}
 
 impl<T> SerializableBody for Body<T> where T: ser::Serialize {}
 
-impl<'de, T> DeserializableBody<'de> for Body<T> where T: de::Deserialize<'de> {}
+impl<'de, T> DeserializableBody<'de> for Body<T>
+where
+    T: de::Deserialize<'de>,
+{
+    fn append_section(&mut self, next: Self) -> Result<(), Self> {
+        match (self, next) {
+            (Body::Data(batch), Body::Data(next)) => batch.extend(next),
+            (Body::Sequence(batch), Body::Sequence(next)) => batch.extend(next),
+            (_, next) => return Err(next),
+        }
+        Ok(())
+    }
+}
 
 impl<T> IntoBody for Body<T>
 where

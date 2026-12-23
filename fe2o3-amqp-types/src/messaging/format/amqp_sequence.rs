@@ -133,7 +133,15 @@ impl<T> BodySection for Batch<AmqpSequence<T>> {}
 
 impl<T> SerializableBody for Batch<AmqpSequence<T>> where T: Serialize {}
 
-impl<'de, T> DeserializableBody<'de> for Batch<AmqpSequence<T>> where T: de::Deserialize<'de> {}
+impl<'de, T> DeserializableBody<'de> for Batch<AmqpSequence<T>>
+where
+    T: de::Deserialize<'de>,
+{
+    fn append_section(&mut self, next: Self) -> Result<(), Self> {
+        self.extend(next);
+        Ok(())
+    }
+}
 
 impl<T> IntoBody for Batch<AmqpSequence<T>>
 where

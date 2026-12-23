@@ -7,11 +7,12 @@ use serde::{
     ser::SerializeStruct,
     Serialize,
 };
-use serde_amqp::__constants::{DESCRIBED_BASIC, DESCRIPTOR};
+use serde_amqp::__constants::{DESCRIBED_BASIC, DESCRIBED_SECTIONS, DESCRIPTOR};
 
 use super::{
-    AmqpSequence, AmqpValue, ApplicationProperties, Batch, Data, DeliveryAnnotations, Footer,
-    FromBody, Header, IntoBody, MessageAnnotations, Properties, SerializableBody,
+    AmqpSequence, AmqpValue, ApplicationProperties, Batch, Data, DeliveryAnnotations,
+    DeserializableBody, Footer, FromBody, Header, IntoBody, MessageAnnotations, Properties,
+    SerializableBody,
 };
 
 mod body;
@@ -304,7 +305,7 @@ where
         let mut message_annotations = None;
         let mut properties = None;
         let mut application_properties = None;
-        let mut body: Option<B> = None;
+        let mut body: Option<B::Body> = None;
         let mut footer = None;
 
         let mut count = 0;
@@ -338,8 +339,21 @@ where
                 }
                 Field::Body => {
                     let deserializable: Option<B::Body> = seq.next_element()?;
-                    body = deserializable.map(<B as FromBody>::from_body);
-                    count += 1;
+                    match (&mut body, deserializable) {
+                        // A batch of sections can end early, for example where
+                        // the descriptor encoding changes, so append the next
+                        // part instead of replacing the body
+                        (Some(previous), Some(next)) => {
+                            if let Err(next) = previous.append_section(next) {
+                                *previous = next;
+                                count += 1;
+                            }
+                        }
+                        (_, deserializable) => {
+                            body = deserializable;
+                            count += 1;
+                        }
+                    }
                 }
                 Field::Footer => {
                     footer = seq.next_element()?;
@@ -349,7 +363,7 @@ where
         }
 
         let body = match body {
-            Some(body) => body,
+            Some(body) => B::from_body(body),
             None => B::from_empty_body().map_err(de::Error::custom)?,
         };
 
@@ -375,7 +389,9 @@ where
         D: serde::Deserializer<'de>,
     {
         deserializer.deserialize_struct(
-            DESCRIBED_BASIC,
+            // A body can take more than one element, so the number of
+            // elements is not bounded by the seven sections
+            DESCRIBED_SECTIONS,
             &[
                 DESCRIPTOR,
                 "header",
@@ -929,5 +945,73 @@ mod tests {
             .footer(Footer::default())
             .build();
         assert_eq!(message.0, expected);
+    }
+
+    /// Eight body sections whose descriptors alternate between the code and the
+    /// symbol, followed by a footer
+    fn sections_with_alternating_descriptor_encodings(code: u8, name: &str) -> Vec<u8> {
+        let mut buf = vec![0x0u8, 0x53, 0x70, 0x45];
+        for i in 0..8u8 {
+            if i % 2 == 0 {
+                buf.extend([0x0, 0x53, code]);
+            } else {
+                buf.extend([0x0, 0xa3, name.len() as u8]);
+                buf.extend(name.as_bytes());
+            }
+            match code {
+                0x75 => buf.extend([0xa0, 0x1, i]),
+                _ => buf.extend([0xc0, 0x3, 0x1, 0x54, i]),
+            }
+        }
+        buf.extend([0x0, 0x53, 0x78, 0xc1, 0x1, 0x0]);
+        buf
+    }
+
+    #[test]
+    fn test_decode_message_with_data_sections_in_both_descriptor_encodings() {
+        let buf = sections_with_alternating_descriptor_encodings(0x75, "amqp:data:binary");
+        let batch: Batch<Data> = (0..8u8).map(|i| Data(Binary::from(vec![i]))).collect();
+        let expected = Message::builder()
+            .header(Header::default())
+            .data_batch(batch.clone())
+            .footer(Footer::default())
+            .build();
+
+        let message: Deserializable<Message<Batch<Data>>> = from_slice(&buf).unwrap();
+        assert_eq!(message.0, expected);
+        let message: Deserializable<Message<Batch<Data>>> = from_reader(&buf[..]).unwrap();
+        assert_eq!(message.0, expected);
+
+        let message: Deserializable<Message<Body<Value>>> = from_slice(&buf).unwrap();
+        assert_eq!(message.0.body, Body::Data(batch.clone()));
+        assert!(message.0.footer.is_some());
+
+        let message: Deserializable<Message<Option<Batch<Data>>>> = from_slice(&buf).unwrap();
+        assert_eq!(message.0.body, Some(batch));
+        assert!(message.0.footer.is_some());
+    }
+
+    #[test]
+    fn test_decode_message_with_sequence_sections_in_both_descriptor_encodings() {
+        let buf = sections_with_alternating_descriptor_encodings(0x76, "amqp:amqp-sequence:list");
+        let batch: Batch<AmqpSequence<i32>> = (0..8).map(|i| AmqpSequence::new(vec![i])).collect();
+        let expected = Message::builder()
+            .header(Header::default())
+            .sequence_batch(batch)
+            .footer(Footer::default())
+            .build();
+
+        let message: Deserializable<Message<Batch<AmqpSequence<i32>>>> = from_slice(&buf).unwrap();
+        assert_eq!(message.0, expected);
+        let message: Deserializable<Message<Batch<AmqpSequence<i32>>>> =
+            from_reader(&buf[..]).unwrap();
+        assert_eq!(message.0, expected);
+
+        let message: Deserializable<Message<Body<Value>>> = from_slice(&buf).unwrap();
+        let batch: Batch<AmqpSequence<Value>> = (0..8)
+            .map(|i| AmqpSequence::new(vec![Value::Int(i)]))
+            .collect();
+        assert_eq!(message.0.body, Body::Sequence(batch));
+        assert!(message.0.footer.is_some());
     }
 }

@@ -128,7 +128,12 @@ impl BodySection for Batch<Data> {}
 
 impl SerializableBody for Batch<Data> {}
 
-impl DeserializableBody<'_> for Batch<Data> {}
+impl DeserializableBody<'_> for Batch<Data> {
+    fn append_section(&mut self, next: Self) -> Result<(), Self> {
+        self.extend(next);
+        Ok(())
+    }
+}
 
 impl IntoBody for Batch<Data> {
     type Body = Self;

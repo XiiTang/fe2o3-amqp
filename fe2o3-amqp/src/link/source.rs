@@ -60,7 +60,11 @@ fn verify_filter(
         None => return result,
     };
 
-    for (key, _value) in desired.iter() {
+    for (key, value) in desired.iter() {
+        // A null filter acts as if the key were absent (AMQP 1.0 section 3.5.8)
+        if let Value::Null = value {
+            continue;
+        }
         if let Some(Value::Null) | None = supported.as_ref().and_then(|m| m.get(key)) {
             match &mut result {
                 Ok(_) => {
@@ -163,6 +167,25 @@ mod tests {
         supported.insert(
             filters::LegacyAmqpDirectBinding::descriptor_name(),
             Value::Described(Box::new(filter.into())),
+        );
+
+        assert!(verify_filter(&Some(desired), &Some(supported)).is_ok());
+    }
+
+    #[test]
+    fn null_desired_filter_is_not_required_in_supported_filter_set() {
+        let mut desired = FilterSet::new();
+        desired.insert(
+            filters::LegacyAmqpDirectBinding::descriptor_name(),
+            Value::Null,
+        );
+
+        assert!(verify_filter(&Some(desired.clone()), &None).is_ok());
+
+        let mut supported = FilterSet::new();
+        supported.insert(
+            filters::LegacyAmqpDirectBinding::descriptor_name(),
+            Value::Null,
         );
 
         assert!(verify_filter(&Some(desired), &Some(supported)).is_ok());

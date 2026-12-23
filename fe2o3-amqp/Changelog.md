@@ -5,6 +5,7 @@
 1. **Bugfix**: SASL `EXTERNAL` now sends an empty initial response and answers an empty challenge with an empty response (RFC 4422), so it authenticates against servers that challenge a missing initial response, such as ActiveMQ Artemis. A challenge with data is still an error.
 2. **Security**: the `rustls` feature now requires `webpki-roots` "1.0.11", whose root bundle drops the emSign roots removed upstream: "emSign ECC Root CA - G3", "emSign Root CA - C1" and "emSign ECC Root CA - C3". The previous `"1"` caret requirement let an existing lock keep an older bundle and still trust those roots.
 3. **Security**: the `rustls-tls-webpki-roots` feature of `fe2o3-amqp-ws` also depends on `webpki-roots` "1.0.11" directly so the resolved 1.x is fixed even with an otherwise stale lock.
+4. **Bugfix**: `Receiver::recv` stays cancel-safe through a close it starts itself (an oversized or malformed delivery, or a transactional acquisition). If `recv` is dropped during that close, the next `recv` completes it and returns the original error instead of `LinkStateError::RemoteClosed`; a close that the peer answers with a non-closing `Detach` is not covered. Detaching and resuming the receiver drops such a pending close. A link now enters `DetachSent` or `CloseSent` only when the send of its `Detach` has finished, so a close dropped while the outgoing channel is full is not left waiting for an answer to a `Detach` that was never sent.
 
 ## 0.18.4
 

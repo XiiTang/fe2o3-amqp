@@ -442,10 +442,9 @@ where
         closed: bool,
         error: Option<definitions::Error>,
     ) -> Result<(), Self::DetachError> {
-        // Change the state whether sending the detach frame succeeds or not
-        match (&self.local_state, closed) {
-            (LinkState::Attached, false) => self.local_state = LinkState::DetachSent,
-            (LinkState::Attached, true) => self.local_state = LinkState::CloseSent,
+        let next_state = match (&self.local_state, closed) {
+            (LinkState::Attached, false) => LinkState::DetachSent,
+            (LinkState::Attached, true) => LinkState::CloseSent,
             _ => return Err(DetachError::IllegalState),
         };
 
@@ -471,10 +470,18 @@ where
                         None => DetachError::IllegalState, // defensive: no stop reason recorded; failure is link-local
                     });
 
+                // Change the state whether sending the detach frame succeeds or
+                // not, but only once the send is done: if this is dropped while
+                // the channel is full, the link stays attached and a later call
+                // sends the detach.
+                self.local_state = next_state;
                 self.output_handle.take();
                 result
             }
-            None => Err(DetachError::IllegalState),
+            None => {
+                self.local_state = next_state;
+                Err(DetachError::IllegalState)
+            }
         }
     }
 
@@ -1062,6 +1069,7 @@ pub(crate) mod test_util {
             outgoing: outgoing_tx,
             incoming: incoming_rx,
             incomplete_transfer: None,
+            self_close: None,
         };
         (inner, session_rx, outgoing_rx, incoming_tx)
     }

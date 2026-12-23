@@ -843,6 +843,19 @@ pub(crate) struct ReceiverInner<L: endpoint::ReceiverLink> {
 
     // Wrap in a box to avoid clippy warning large_enum_variant on link acceptor's output
     pub(crate) incomplete_transfer: Option<Box<IncompleteTransfer>>,
+
+    /// A close the receiver started itself, recorded before its closing
+    /// Detach is sent, so that a `recv` dropped mid-close is resumed by the
+    /// next `recv`, which still returns the cause.
+    pub(crate) self_close: Option<Box<SelfClose>>,
+}
+
+/// A close the receiver started itself: the error its closing Detach
+/// carries, and the error `recv` returns once the close completes.
+#[derive(Debug)]
+pub(crate) struct SelfClose {
+    error: definitions::Error,
+    cause: RecvError,
 }
 
 impl<L: endpoint::ReceiverLink> Drop for ReceiverInner<L> {
@@ -1049,6 +1062,14 @@ where
     where
         for<'de> T: FromBody<'de> + Send,
     {
+        // A close this receiver started itself goes on before anything else
+        // is read: a `recv` dropped mid-close resumes it here.
+        if let Some(close) = &self.self_close {
+            let error = close.error.clone();
+            let result = self.close_with_error(Some(error)).await; // cancel safe
+            return Err(self.finish_self_close(result));
+        }
+
         // When the session or the connection stops, the channel closes and this
         // returns `RecvError::LinkStateError(SessionStopped(reason))` with the
         // stop reason observed by the link.
@@ -1102,9 +1123,37 @@ where
                     "Transactional acquisition is not implemented".to_string(),
                     None,
                 );
-                self.close_with_error(Some(error)).await?; // FIXME: cancel safe? if oneshot chanenl is cancel safe
-                Err(RecvError::TransactionalAcquisitionIsNotImeplemented)
+                Err(self
+                    .close_itself(error, RecvError::TransactionalAcquisitionIsNotImeplemented)
+                    .await)
             }
+        }
+    }
+
+    /// Closes the link because of `cause`, sending `error` in the closing
+    /// Detach, and returns `cause` once the peer answers.
+    ///
+    /// # Cancel safety
+    ///
+    /// The close is recorded before the Detach is sent. If this is dropped,
+    /// the next `recv` resumes the close and returns `cause`.
+    async fn close_itself(&mut self, error: definitions::Error, cause: RecvError) -> RecvError {
+        self.self_close = Some(Box::new(SelfClose {
+            error: error.clone(),
+            cause,
+        }));
+        let result = self.close_with_error(Some(error)).await; // cancel safe
+        self.finish_self_close(result)
+    }
+
+    /// The error a completed self-close returns: its recorded cause, or the
+    /// error that ended the close exchange.
+    fn finish_self_close(&mut self, result: Result<(), DetachError>) -> RecvError {
+        let close = self.self_close.take();
+        match (result, close) {
+            (Ok(()), Some(close)) => close.cause,
+            (Ok(()), None) => LinkStateError::IllegalState.into(),
+            (Err(error), _) => error.into(),
         }
     }
 
@@ -1166,8 +1215,7 @@ where
             Some(error.to_string()),
             None,
         );
-        self.close_with_error(Some(detach_error)).await?;
-        Err(error.into())
+        Err(self.close_itself(detach_error, error.into()).await)
     }
 
     async fn on_incomplete_transfer(
@@ -1297,13 +1345,11 @@ where
             )),
             None,
         );
-        match self.close_with_error(Some(error)).await {
-            Ok(()) => RecvError::MessageSizeExceeded(MessageSizeExceeded {
-                size: total_size,
-                max_size,
-            }),
-            Err(detach_error) => detach_error.into(),
-        }
+        let cause = RecvError::MessageSizeExceeded(MessageSizeExceeded {
+            size: total_size,
+            max_size,
+        });
+        self.close_itself(error, cause).await
     }
 
     /// # Cancel safety
@@ -1549,6 +1595,9 @@ impl ReceiverInner<ReceiverLink<Target>> {
         mut initial_remote_attach: Option<Attach>,
         is_reattaching: bool,
     ) -> Result<ReceiverAttachExchange, ReceiverResumeErrorKind> {
+        // The caller chose to detach and resume the link, which replaces a
+        // close left pending by a dropped `recv`
+        self.self_close = None;
         self.reallocate_output_handle().await?;
 
         let exchange = match initial_remote_attach.take() {
@@ -3116,5 +3165,265 @@ mod tests {
         );
         assert!(matches!(result, Err(DetachError::ClosedByRemote)));
         assert!(matches!(&inner.link.local_state, LinkState::Closed));
+    }
+
+    /// Drop `recv()` once it has sent its own closing Detach, as a
+    /// `tokio::select!` whose other branch wins does, and check the Detach.
+    async fn drop_recv_after_closing_detach(
+        inner: &mut ReceiverInner<ReceiverLink<Target>>,
+        outgoing_rx: &mut mpsc::Receiver<LinkFrame>,
+        expected_condition: definitions::ErrorCondition,
+    ) {
+        tokio::select! {
+            biased;
+            result = inner.recv::<String>() => panic!("recv ended before the answer: {result:?}"),
+            frame = outgoing_rx.recv() => match frame {
+                Some(LinkFrame::Detach(detach)) => {
+                    assert!(detach.closed);
+                    assert_eq!(detach.error.unwrap().condition, expected_condition);
+                }
+                other => panic!("expected the closing Detach, got {other:?}"),
+            },
+        }
+        assert!(matches!(inner.link.local_state, LinkState::CloseSent));
+    }
+
+    /// The peer's answer to a closing Detach.
+    async fn answer_close(incoming_tx: &mpsc::Sender<LinkFrame>) {
+        incoming_tx
+            .send(LinkFrame::Detach(Detach {
+                handle: Handle(0),
+                closed: true,
+                error: None,
+            }))
+            .await
+            .unwrap();
+    }
+
+    /// `recv()` is cancel-safe through the close it starts itself: dropped
+    /// once its closing Detach is out, the next `recv()` takes the peer's
+    /// answer as the answer to that Detach and returns the cause, not
+    /// `RemoteClosed`.
+    #[tokio::test]
+    async fn oversized_delivery_close_resumes_after_recv_is_dropped_mid_close() {
+        let (mut inner, _session_rx, mut outgoing_rx, incoming_tx) =
+            make_receiver_inner_with_channels(4096);
+        inner.link.max_message_size = 100;
+        incoming_tx
+            .send(make_link_frame(
+                make_incoming_transfer(1, Some(vec![0x01]), false, false),
+                Payload::from(vec![0u8; 120]),
+            ))
+            .await
+            .unwrap();
+        drop_recv_after_closing_detach(
+            &mut inner,
+            &mut outgoing_rx,
+            definitions::ErrorCondition::from(LinkError::MessageSizeExceeded),
+        )
+        .await;
+        answer_close(&incoming_tx).await;
+
+        let error = inner.recv::<String>().await.unwrap_err();
+        assert_message_size_exceeded(error, 120, 100);
+        assert!(matches!(inner.link.local_state, LinkState::Closed));
+        assert!(outgoing_rx.try_recv().is_err(), "the close is not repeated");
+    }
+
+    /// Dropped while the closing Detach waits for room in a full outgoing
+    /// channel, the next `recv()` sends that Detach instead of waiting for an
+    /// answer to a Detach the peer never got.
+    #[tokio::test]
+    async fn self_close_resumes_after_recv_is_dropped_before_the_detach_is_sent() {
+        let (mut inner, _session_rx, mut outgoing_rx, incoming_tx) =
+            make_receiver_inner_with_channels(4096);
+        inner.link.max_message_size = 100;
+        let filler = || {
+            LinkFrame::Detach(Detach {
+                handle: Handle(9),
+                closed: false,
+                error: None,
+            })
+        };
+        while inner.outgoing.try_send(filler()).is_ok() {}
+        incoming_tx
+            .send(make_link_frame(
+                make_incoming_transfer(1, Some(vec![0x01]), false, false),
+                Payload::from(vec![0u8; 120]),
+            ))
+            .await
+            .unwrap();
+        let dropped = timeout(Duration::from_millis(50), inner.recv::<String>()).await;
+        assert!(
+            dropped.is_err(),
+            "recv ended with a full channel: {dropped:?}"
+        );
+        assert!(matches!(inner.link.local_state, LinkState::Attached));
+
+        let peer = async {
+            loop {
+                match outgoing_rx.recv().await {
+                    Some(LinkFrame::Detach(detach)) if detach.closed => break detach,
+                    Some(_) => continue,
+                    None => panic!("the closing Detach was not sent"),
+                }
+            }
+        };
+        let (result, detach) = timeout(Duration::from_secs(5), async {
+            tokio::join!(inner.recv::<String>(), async {
+                let detach = peer.await;
+                answer_close(&incoming_tx).await;
+                detach
+            })
+        })
+        .await
+        .expect("the resumed close hangs");
+        assert_eq!(
+            detach.error.unwrap().condition,
+            definitions::ErrorCondition::from(LinkError::MessageSizeExceeded)
+        );
+        assert_message_size_exceeded(result.unwrap_err(), 120, 100);
+        assert!(matches!(inner.link.local_state, LinkState::Closed));
+    }
+
+    /// Detaching and resuming the link replaces a close that a dropped
+    /// `recv()` left pending: the resumed link is not closed with the old
+    /// error by the next `recv()`.
+    #[tokio::test]
+    async fn resuming_the_link_drops_a_pending_self_close() {
+        let (mut inner, mut session_rx, mut outgoing_rx, incoming_tx) =
+            make_receiver_inner_with_channels(4096);
+        inner.link.max_message_size = 100;
+        let filler = || {
+            LinkFrame::Detach(Detach {
+                handle: Handle(9),
+                closed: false,
+                error: None,
+            })
+        };
+        while inner.outgoing.try_send(filler()).is_ok() {}
+        incoming_tx
+            .send(make_link_frame(
+                make_incoming_transfer(1, Some(vec![0x01]), false, false),
+                Payload::from(vec![0u8; 120]),
+            ))
+            .await
+            .unwrap();
+        let dropped = timeout(Duration::from_millis(50), inner.recv::<String>()).await;
+        assert!(
+            dropped.is_err(),
+            "recv ended with a full channel: {dropped:?}"
+        );
+        assert!(inner.self_close.is_some());
+        while outgoing_rx.try_recv().is_ok() {}
+
+        let (detached, ()) = tokio::join!(inner.detach_with_error(None), async {
+            loop {
+                match outgoing_rx.recv().await {
+                    Some(LinkFrame::Detach(detach)) => {
+                        assert!(!detach.closed);
+                        break;
+                    }
+                    Some(_) => continue,
+                    None => panic!("no Detach was sent"),
+                }
+            }
+            incoming_tx
+                .send(LinkFrame::Detach(Detach {
+                    handle: Handle(0),
+                    closed: false,
+                    error: None,
+                }))
+                .await
+                .unwrap();
+        });
+        detached.unwrap();
+
+        let (resumed, _incoming_tx) =
+            tokio::join!(inner.resume_incoming_attach(None, false), async {
+                let incoming_tx = match session_rx.recv().await {
+                    Some(SessionControl::AllocateLink {
+                        link_relay,
+                        responder,
+                        ..
+                    }) => {
+                        let _ = responder.send(Ok(OutputHandle(0)));
+                        match link_relay {
+                            LinkRelay::Sender { tx, .. } => tx,
+                            LinkRelay::Receiver { tx, .. } => tx,
+                        }
+                    }
+                    _ => panic!("expected AllocateLink"),
+                };
+                loop {
+                    match outgoing_rx.recv().await {
+                        Some(LinkFrame::Attach(_)) => break,
+                        Some(_) => continue,
+                        None => panic!("no Attach was sent"),
+                    }
+                }
+                incoming_tx
+                    .send(LinkFrame::Attach(peer_sender_attach()))
+                    .await
+                    .unwrap();
+                incoming_tx
+            });
+        let _exchange = resumed.unwrap();
+        assert!(matches!(inner.link.local_state, LinkState::Attached));
+
+        let waiting = timeout(Duration::from_millis(50), inner.recv::<String>()).await;
+        assert!(
+            waiting.is_err(),
+            "recv ended on the resumed link: {waiting:?}"
+        );
+        while let Ok(frame) = outgoing_rx.try_recv() {
+            assert!(
+                !matches!(frame, LinkFrame::Detach(_)),
+                "the resumed link was closed: {frame:?}"
+            );
+        }
+        assert!(matches!(inner.link.local_state, LinkState::Attached));
+    }
+
+    /// The close a malformed delivery starts resumes the same way.
+    #[tokio::test]
+    async fn malformed_delivery_close_resumes_after_recv_is_dropped_mid_close() {
+        let (mut inner, _session_rx, mut outgoing_rx, incoming_tx) =
+            make_receiver_inner_with_channels(4096);
+        let mut missing_id = make_incoming_transfer(1, Some(vec![0x01]), true, false);
+        missing_id.delivery_id = None;
+        incoming_tx
+            .send(make_link_frame(missing_id, Payload::from(vec![0u8; 8])))
+            .await
+            .unwrap();
+        drop_recv_after_closing_detach(
+            &mut inner,
+            &mut outgoing_rx,
+            definitions::ErrorCondition::from(definitions::AmqpError::NotAllowed),
+        )
+        .await;
+        answer_close(&incoming_tx).await;
+
+        let error = inner.recv::<String>().await.unwrap_err();
+        assert!(matches!(error, RecvError::DeliveryIdIsNone), "{error:?}");
+        assert!(matches!(inner.link.local_state, LinkState::Closed));
+    }
+
+    /// A Detach the peer sends while no close of the receiver's own is
+    /// pending is still reported as the peer's.
+    #[tokio::test]
+    async fn a_detach_the_peer_sends_on_its_own_is_reported_as_the_peers() {
+        let (mut inner, _session_rx, _outgoing_rx, incoming_tx) =
+            make_receiver_inner_with_channels(4096);
+        answer_close(&incoming_tx).await;
+
+        let error = inner.recv::<String>().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RecvError::LinkStateError(LinkStateError::RemoteClosed)
+            ),
+            "{error:?}"
+        );
     }
 }

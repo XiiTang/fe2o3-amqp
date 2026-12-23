@@ -5,6 +5,14 @@
 1. Fixed panics and length wrapping when deserializing malformed `list`/`map`/
    `array` encodings. Wire-declared sizes and counts are now checked and return
    `Error::InvalidLength` instead of overflowing (issue #427).
+2. Fixed deserializing arrays whose elements are lists, maps, arrays or described values.
+   Every element now reads the shared element constructor, including its descriptor, and
+   the values inside an element read their own constructors. Before, the second element of
+   an array of lists or arrays failed to decode, the entries of a map element were decoded
+   with the map's constructor, and the descriptor was only applied to the first element.
+   An empty array's element constructor is now read, and a constructor longer than the
+   array body returns `Error::InvalidLength` before its descriptor is read. Enum values in an array
+   read their own variant index instead of the format code.
 
 ## 0.18.0
 

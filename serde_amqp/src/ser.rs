@@ -14,7 +14,6 @@ use crate::{
         DESCRIPTOR, LAZY_VALUE, SYMBOL, SYMBOL_REF, TIMESTAMP, TRANSPARENT_VEC, UUID,
     },
     error::Error,
-    format::{OFFSET_LIST32, OFFSET_LIST8, OFFSET_MAP32, OFFSET_MAP8},
     format_code::EncodingCodes,
     serialized_size,
     util::{FieldRole, IsArrayElement, NonNativeType, SequenceType, StructEncoding},
@@ -60,6 +59,19 @@ pub struct Serializer<W> {
     /// Whether we are serializing an array
     /// NOTE: This should only be changed by `SeqSerializer`
     pub is_array_elem: IsArrayElement,
+
+    /// The descriptors in the constructor that the elements of an array share
+    array_descriptors: ArrayDescriptors,
+}
+
+/// The descriptors in the constructor that the elements of an array share.
+///
+/// The first element records them. The other elements do not write their
+/// descriptors, but must match the recorded ones in order.
+#[derive(Debug, Default)]
+struct ArrayDescriptors {
+    bytes: Vec<u8>,
+    matched: usize,
 }
 
 impl<W: Write> From<W> for Serializer<W> {
@@ -77,6 +89,7 @@ impl<W: Write> Serializer<W> {
             seq_type: None,
             struct_encoding: Vec::new(),
             is_array_elem: IsArrayElement::False,
+            array_descriptors: ArrayDescriptors::default(),
         }
     }
 
@@ -93,6 +106,7 @@ impl<W: Write> Serializer<W> {
             seq_type: None,
             struct_encoding: Default::default(),
             is_array_elem: IsArrayElement::False,
+            array_descriptors: ArrayDescriptors::default(),
         }
     }
 
@@ -104,6 +118,7 @@ impl<W: Write> Serializer<W> {
             seq_type: None,
             struct_encoding: vec![StructEncoding::DescribedList],
             is_array_elem: IsArrayElement::False,
+            array_descriptors: ArrayDescriptors::default(),
         }
     }
 
@@ -115,6 +130,7 @@ impl<W: Write> Serializer<W> {
             seq_type: None,
             struct_encoding: vec![StructEncoding::DescribedMap],
             is_array_elem: IsArrayElement::False,
+            array_descriptors: ArrayDescriptors::default(),
         }
     }
 
@@ -126,6 +142,7 @@ impl<W: Write> Serializer<W> {
             seq_type: None,
             struct_encoding: vec![StructEncoding::DescribedBasic],
             is_array_elem: IsArrayElement::False,
+            array_descriptors: ArrayDescriptors::default(),
         }
     }
 
@@ -685,9 +702,35 @@ impl<'a, W: Write + 'a> ser::Serializer for &'a mut Serializer<W> {
         if name == DESCRIPTOR
         // || name == VALUE || name == AMQP_ERROR || name == CONNECTION_ERROR || name == SESSION_ERROR || name == LINK_ERROR
         {
-            let code = [EncodingCodes::DescribedType as u8];
-            self.writer.write_all(&code)?;
-            value.serialize(self)
+            // The descriptor is part of the constructor that the elements of an
+            // array share
+            match self.is_array_elem {
+                IsArrayElement::False => {
+                    let code = [EncodingCodes::DescribedType as u8];
+                    self.writer.write_all(&code)?;
+                    value.serialize(&mut Serializer::new(&mut self.writer))
+                }
+                IsArrayElement::FirstElement => {
+                    let mut descriptor = Vec::new();
+                    value.serialize(&mut Serializer::new(&mut descriptor))?;
+                    let code = [EncodingCodes::DescribedType as u8];
+                    self.writer.write_all(&code)?;
+                    self.writer.write_all(&descriptor)?;
+                    self.array_descriptors.bytes.extend_from_slice(&descriptor);
+                    Ok(())
+                }
+                IsArrayElement::OtherElement => {
+                    let mut descriptor = Vec::new();
+                    value.serialize(&mut Serializer::new(&mut descriptor))?;
+                    let recorded = &mut self.array_descriptors;
+                    let end = recorded.matched + descriptor.len();
+                    if recorded.bytes.get(recorded.matched..end) != Some(&descriptor[..]) {
+                        return Err(array_descriptor_mismatch());
+                    }
+                    recorded.matched = end;
+                    Ok(())
+                }
+            }
         } else {
             let mut state = self.serialize_map(Some(1))?;
             state.serialize_entry(&variant_index, value)?;
@@ -833,6 +876,8 @@ pub struct SeqSerializer<'a, W: 'a> {
     se: &'a mut Serializer<W>,
     num: usize,
     state: SeqSerializerState,
+    /// The descriptors of the array element constructor
+    descriptors: Vec<u8>,
 }
 
 impl<'a, W: 'a> SeqSerializer<'a, W> {
@@ -841,6 +886,7 @@ impl<'a, W: 'a> SeqSerializer<'a, W> {
             se,
             num: 0,
             state: SeqSerializerState::Init(len),
+            descriptors: Vec::new(),
         }
     }
 
@@ -886,23 +932,26 @@ impl<'a, W: Write + 'a> ser::SerializeSeq for SeqSerializer<'a, W> {
                 value.serialize(&mut se)?;
             }
             Some(SequenceType::Array) => {
-                let mut se = match self.num {
+                let descriptors = std::mem::take(&mut self.descriptors);
+                let is_first = self.num == 0;
+                let buf = self.get_buffer_mut_or_alloc(value)?;
+                let mut se = Serializer::new(buf);
+                se.is_array_elem = match is_first {
                     // The first element should include the contructor code
-                    0 => {
-                        let buf = self.get_buffer_mut_or_alloc(value)?;
-                        let mut serializer = Serializer::new(buf);
-                        serializer.is_array_elem = IsArrayElement::FirstElement;
-                        serializer
-                    }
+                    true => IsArrayElement::FirstElement,
                     // The remaining element should only write the value bytes
-                    _ => {
-                        let buf = self.get_buffer_mut_or_alloc(value)?;
-                        let mut serializer = Serializer::new(buf);
-                        serializer.is_array_elem = IsArrayElement::OtherElement;
-                        serializer
-                    }
+                    false => IsArrayElement::OtherElement,
+                };
+                se.array_descriptors = ArrayDescriptors {
+                    bytes: descriptors,
+                    matched: 0,
                 };
                 value.serialize(&mut se)?;
+                let ArrayDescriptors { bytes, matched } = std::mem::take(&mut se.array_descriptors);
+                if !is_first && matched != bytes.len() {
+                    return Err(array_descriptor_mismatch());
+                }
+                self.descriptors = bytes;
             }
             Some(SequenceType::TransparentVec) => {
                 // FIXME: Directly write to the writer
@@ -920,7 +969,7 @@ impl<'a, W: Write + 'a> ser::SerializeSeq for SeqSerializer<'a, W> {
     fn end(self) -> Result<Self::Ok, Self::Error> {
         // let Self { se, num, buf } = self;
 
-        let Self { se, num, state } = self;
+        let Self { se, num, state, .. } = self;
         let buf = match state {
             SeqSerializerState::Init(_) => Vec::new(),
             SeqSerializerState::Buffer(buf) => buf,
@@ -942,32 +991,50 @@ fn write_array<'a, W: Write + 'a>(
     buf: &'a [u8],
     ext_is_array_elem: &IsArrayElement,
 ) -> Result<(), Error> {
-    let len = buf.len();
+    write_compound(
+        &mut writer,
+        num,
+        buf,
+        ext_is_array_elem,
+        [EncodingCodes::Array8, EncodingCodes::Array32],
+        false,
+    )
+}
 
-    match len {
-        0..=U8_MAX_MINUS_1 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Array8 as u8];
-                writer.write_all(&code)?;
-            }
+/// Write a `list`, `map` or `array` with the encoded body `buf` of `num` items,
+/// using the 8-bit or the 32-bit code in `codes`
+fn write_compound<W: Write>(
+    writer: &mut W,
+    num: usize,
+    buf: &[u8],
+    ext_is_array_elem: &IsArrayElement,
+    codes: [EncodingCodes; 2],
+    is_list: bool,
+) -> Result<(), Error> {
+    let len = buf.len();
+    let width = ext_is_array_elem
+        .compound_width(len, num, is_list)
+        .ok_or_else(Error::too_long)?;
+    if ext_is_array_elem.writes_constructor() {
+        let [code8, code32] = codes;
+        let code = match width {
+            0 => EncodingCodes::List0,
+            1 => code8,
+            _ => code32,
+        };
+        writer.write_all(&[code as u8])?;
+    }
+    match width {
+        0 => {}
+        1 => {
             // `len` must include the one byte taken by `num`
-            let len = len + 1; // not using const OFFSET because it includes format code
-            let len_num = [len as u8, num as u8];
-            writer.write_all(&len_num)?;
+            writer.write_all(&[(len + 1) as u8, num as u8])?;
         }
-        U8_MAX..=U32_MAX_MINUS_4 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Array32 as u8];
-                writer.write_all(&code)?;
-            }
+        _ => {
             // `len` must include the four bytes taken by `num`
-            let len = len + 4; // not using const OFFSET because it includes format code
-            let len = (len as u32).to_be_bytes();
-            let num = (num as u32).to_be_bytes();
-            writer.write_all(&len)?;
-            writer.write_all(&num)?;
+            writer.write_all(&((len + 4) as u32).to_be_bytes())?;
+            writer.write_all(&(num as u32).to_be_bytes())?;
         }
-        _ => return Err(Error::too_long()),
     }
     writer.write_all(buf)?;
     Ok(())
@@ -1024,42 +1091,14 @@ fn write_list<'a, W: Write + 'a>(
     buf: &'a [u8],
     ext_is_array_elem: &IsArrayElement,
 ) -> Result<(), Error> {
-    let len = buf.len();
-
-    // if `len` < 255, `num` must be smaller than 255
-    match len {
-        0 => {
-            let code = [EncodingCodes::List0 as u8];
-            writer.write_all(&code)?;
-        }
-        // FIXME: whether `len` should be below 255-1
-        1..=U8_MAX_MINUS_1 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::List8 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the one byte taken by `num`
-            let len = len + OFFSET_LIST8;
-            let len_num = [len as u8, num as u8];
-            writer.write_all(&len_num)?;
-        }
-        // FIXME: whether `len` should be below u32::MAX - 4
-        U8_MAX..=U32_MAX_MINUS_4 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::List32 as u8];
-                writer.write_all(&code)?;
-            }
-            // Length including the four bytes taken by `num`
-            let len = len + OFFSET_LIST32;
-            let len: [u8; 4] = (len as u32).to_be_bytes();
-            let num: [u8; 4] = (num as u32).to_be_bytes();
-            writer.write_all(&len)?;
-            writer.write_all(&num)?;
-        }
-        _ => return Err(Error::too_long()),
-    }
-    writer.write_all(buf)?;
-    Ok(())
+    write_compound(
+        &mut writer,
+        num,
+        buf,
+        ext_is_array_elem,
+        [EncodingCodes::List8, EncodingCodes::List32],
+        true,
+    )
 }
 
 #[derive(Debug)]
@@ -1265,37 +1304,14 @@ fn write_map<'a, W: Write + 'a>(
     buf: &'a [u8],
     ext_is_array_elem: &IsArrayElement,
 ) -> Result<(), Error> {
-    let len = buf.len();
-
-    match len {
-        // FIXME: Whether `len` should be 255 - 1
-        0..=U8_MAX_MINUS_1 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Map8 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the one byte taken by `num`
-            let len = len + OFFSET_MAP8;
-            let len_num = [len as u8, num as u8];
-            writer.write_all(&len_num)?;
-        }
-        // FIXME: whether `len` should be u32::MAX - 4
-        U8_MAX..=U32_MAX_MINUS_4 => {
-            if let IsArrayElement::False | IsArrayElement::FirstElement = ext_is_array_elem {
-                let code = [EncodingCodes::Map32 as u8];
-                writer.write_all(&code)?;
-            }
-            // `len` must include the four bytes taken by `num`
-            let len = len + OFFSET_MAP32;
-            let len = (len as u32).to_be_bytes();
-            let num = (num as u32).to_be_bytes();
-            writer.write_all(&len)?;
-            writer.write_all(&num)?;
-        }
-        _ => return Err(Error::too_long()),
-    }
-    writer.write_all(buf)?;
-    Ok(())
+    write_compound(
+        &mut writer,
+        num,
+        buf,
+        ext_is_array_elem,
+        [EncodingCodes::Map8, EncodingCodes::Map32],
+        false,
+    )
 }
 
 /// Serializer for tuple struct types
@@ -1352,13 +1368,16 @@ impl<'a, W: Write + 'a> ser::SerializeTupleStruct for TupleStructSerializer<'a, 
                     StructEncoding::None => {
                         // serialize regualr tuple struct as a list like in tuple
                         let mut serializer = Serializer::new(&mut self.buf);
-                        serializer.is_array_elem = self.se.is_array_elem.clone();
                         value.serialize(&mut serializer)
                     }
                     StructEncoding::DescribedBasic => {
                         let mut serializer = Serializer::new(&mut self.buf);
                         serializer.is_array_elem = self.se.is_array_elem.clone();
-                        value.serialize(&mut serializer)
+                        serializer.array_descriptors =
+                            std::mem::take(&mut self.se.array_descriptors);
+                        let result = value.serialize(&mut serializer);
+                        self.se.array_descriptors = serializer.array_descriptors;
+                        result
                     }
                     StructEncoding::DescribedList => {
                         let mut serializer = Serializer::described_list(&mut self.buf);
@@ -1380,7 +1399,7 @@ impl<'a, W: Write + 'a> ser::SerializeTupleStruct for TupleStructSerializer<'a, 
                     &mut self.se.writer,
                     self.count,
                     &self.buf,
-                    &IsArrayElement::False,
+                    &self.se.is_array_elem,
                 )
             }
             StructEncoding::DescribedBasic => {
@@ -1395,7 +1414,7 @@ impl<'a, W: Write + 'a> ser::SerializeTupleStruct for TupleStructSerializer<'a, 
                     &mut self.se.writer,
                     self.count,
                     &self.buf,
-                    &IsArrayElement::False,
+                    &self.se.is_array_elem,
                 )
             }
             StructEncoding::DescribedMap => {
@@ -1448,7 +1467,6 @@ impl<'a, W: Write + 'a> ser::SerializeStruct for StructSerializer<'a, W> {
                 StructEncoding::None => {
                     // normal struct will be serialized as a list
                     let mut serializer = Serializer::new(&mut self.buf);
-                    serializer.is_array_elem = self.se.is_array_elem.clone();
                     value.serialize(&mut serializer)
                 }
                 StructEncoding::DescribedBasic => value.serialize(self.as_mut()),
@@ -1554,7 +1572,8 @@ impl<'a, W: Write + 'a> ser::SerializeTupleVariant for VariantSerializer<'a, W> 
         ser::Serialize::serialize(&self.variant_index, &mut key_se)?;
 
         // Write values
-        write_list(&mut writer, self.num, &self.buf, &self.se.is_array_elem)?;
+        // Only the outer map shares the array element constructor
+        write_list(&mut writer, self.num, &self.buf, &IsArrayElement::False)?;
 
         // Write entire list
         let buf = writer.into_inner().freeze();
@@ -1577,6 +1596,12 @@ impl<'a, W: Write + 'a> ser::SerializeStructVariant for VariantSerializer<'a, W>
     fn end(self) -> Result<Self::Ok, Self::Error> {
         <Self as ser::SerializeTupleVariant>::end(self)
     }
+}
+
+fn array_descriptor_mismatch() -> Error {
+    Error::Message(String::from(
+        "the elements of an array must have the same descriptors",
+    ))
 }
 
 #[cfg(test)]
@@ -2010,6 +2035,290 @@ mod test {
         ];
         expected.append(&mut (0..254).collect());
         assert_eq_on_serialized_vs_expected(val, &expected);
+    }
+
+    /// All elements of an array share the constructor written before the
+    /// first element, and the size of the encoding matches `serialized_size`
+    fn assert_array_encoding<T: Serialize>(val: T, expected: &[u8]) {
+        assert_eq_on_serialized_vs_expected(&val, expected);
+        assert_eq!(serialized_size(&val).unwrap(), expected.len());
+    }
+
+    #[test]
+    fn test_serialize_array_of_lists() {
+        // Compound elements use the 32-bit width so that siblings of any size
+        // share the constructor. The empty list is not encoded as list0.
+        let val = Array::from(vec![vec![], vec![1i32]]);
+        let expected = vec![
+            EncodingCodes::Array8 as u8,
+            1 + 1 + 8 + 10, // count, constructor and elements
+            2,              // count
+            EncodingCodes::List32 as u8,
+            0,
+            0,
+            0,
+            4, // size
+            0,
+            0,
+            0,
+            0, // count
+            0,
+            0,
+            0,
+            6, // size
+            0,
+            0,
+            0,
+            1, // count
+            EncodingCodes::SmallInt as u8,
+            1,
+        ];
+        assert_array_encoding(val, &expected);
+
+        // The second element needs the 32-bit width
+        let val = Array::from(vec![vec![1i32], vec![2; 200]]);
+        let serialized = to_vec(&val).unwrap();
+        assert_eq!(serialized[0], EncodingCodes::Array32 as u8);
+        assert_eq!(serialized[9], EncodingCodes::List32 as u8);
+        assert_eq!(&serialized[10..20], &[0, 0, 0, 6, 0, 0, 0, 1, 0x54, 1]);
+        assert_eq!(&serialized[20..28], &[0, 0, 1, 0x94, 0, 0, 0, 200]);
+        assert_eq!(serialized_size(&val).unwrap(), serialized.len());
+    }
+
+    #[test]
+    fn test_serialize_array_of_maps() {
+        use crate::primitives::OrderedMap;
+
+        let mut map = OrderedMap::new();
+        map.insert(1i32, true);
+        let val = Array::from(vec![OrderedMap::new(), map]);
+        let expected = vec![
+            EncodingCodes::Array8 as u8,
+            1 + 1 + 8 + 11, // count, constructor and elements
+            2,              // count
+            EncodingCodes::Map32 as u8,
+            0,
+            0,
+            0,
+            4, // size
+            0,
+            0,
+            0,
+            0, // count
+            0,
+            0,
+            0,
+            7, // size
+            0,
+            0,
+            0,
+            2, // count
+            EncodingCodes::SmallInt as u8,
+            1,
+            EncodingCodes::BooleanTrue as u8,
+        ];
+        assert_array_encoding(val, &expected);
+    }
+
+    #[test]
+    fn test_serialize_array_of_structs() {
+        // A struct is encoded as a list. Its fields are list items, which have
+        // their own constructors in every element.
+        #[derive(Serialize)]
+        struct Foo {
+            a: i32,
+            b: bool,
+        }
+
+        let val = Array::from(vec![Foo { a: 1, b: true }, Foo { a: 2, b: false }]);
+        let expected = vec![
+            EncodingCodes::Array8 as u8,
+            1 + 1 + 11 + 11, // count, constructor and elements
+            2,               // count
+            EncodingCodes::List32 as u8,
+            0,
+            0,
+            0,
+            7, // size
+            0,
+            0,
+            0,
+            2, // count
+            EncodingCodes::SmallInt as u8,
+            1,
+            EncodingCodes::BooleanTrue as u8,
+            0,
+            0,
+            0,
+            7, // size
+            0,
+            0,
+            0,
+            2, // count
+            EncodingCodes::SmallInt as u8,
+            2,
+            EncodingCodes::BooleanFalse as u8,
+        ];
+        assert_array_encoding(val, &expected);
+    }
+
+    #[test]
+    fn test_serialize_array_of_described_values() {
+        use crate::described::Described;
+        use crate::value::Value;
+
+        // The descriptor is part of the shared constructor
+        let described = |i| Described {
+            descriptor: Descriptor::Code(0x13),
+            value: Value::List(vec![Value::Int(i)]),
+        };
+        let val = Array::from(vec![described(1), described(2)]);
+        let expected = vec![
+            EncodingCodes::Array8 as u8,
+            1 + 4 + 10 + 10, // count, constructor and elements
+            2,               // count
+            EncodingCodes::DescribedType as u8,
+            EncodingCodes::SmallUlong as u8,
+            0x13,
+            EncodingCodes::List32 as u8,
+            0,
+            0,
+            0,
+            6, // size
+            0,
+            0,
+            0,
+            1, // count
+            EncodingCodes::SmallInt as u8,
+            1,
+            0,
+            0,
+            0,
+            6, // size
+            0,
+            0,
+            0,
+            1, // count
+            EncodingCodes::SmallInt as u8,
+            2,
+        ];
+        assert_array_encoding(val, &expected);
+    }
+
+    #[test]
+    fn test_serialize_array_rejects_different_descriptors() {
+        use crate::described::Described;
+        use crate::value::Value;
+
+        // The elements share one constructor, so they cannot have different
+        // descriptors, or a descriptor on some elements only
+        let described = |code| Described {
+            descriptor: Descriptor::Code(code),
+            value: Value::List(vec![Value::Int(1)]),
+        };
+        let val = Array::from(vec![described(0x13), described(0x14)]);
+        assert!(to_vec(&val).is_err());
+
+        let list = Value::List(vec![Value::Int(1)]);
+        let val = Array::from(vec![
+            Value::Described(Box::new(described(0x13))),
+            list.clone(),
+        ]);
+        assert!(to_vec(&val).is_err());
+        let val = Array::from(vec![list, Value::Described(Box::new(described(0x13)))]);
+        assert!(to_vec(&val).is_err());
+    }
+
+    #[test]
+    fn test_serialize_array_of_enum_variants() {
+        #[derive(Serialize)]
+        enum Foo {
+            A(i32, i32),
+            B(),
+        }
+
+        // A variant is a map of the variant index and a list of the fields.
+        // The map shares the constructor, the list has its own.
+        let val = Array::from(vec![Foo::A(1, 2), Foo::B()]);
+        let expected = vec![
+            EncodingCodes::Array8 as u8,
+            1 + 1 + 16 + 11, // count, constructor and elements
+            2,               // count
+            EncodingCodes::Map32 as u8,
+            0,
+            0,
+            0,
+            12, // size
+            0,
+            0,
+            0,
+            2, // count
+            EncodingCodes::Uint0 as u8,
+            EncodingCodes::List8 as u8,
+            5, // size
+            2, // count
+            EncodingCodes::SmallInt as u8,
+            1,
+            EncodingCodes::SmallInt as u8,
+            2,
+            0,
+            0,
+            0,
+            7, // size
+            0,
+            0,
+            0,
+            2, // count
+            EncodingCodes::SmallUint as u8,
+            1,
+            EncodingCodes::List0 as u8,
+        ];
+        assert_array_encoding(val, &expected);
+    }
+
+    #[cfg(feature = "serde_amqp_derive")]
+    #[test]
+    fn test_serialize_array_of_described_composites() {
+        use crate as serde_amqp;
+        use crate::macros::SerializeComposite;
+
+        #[derive(Debug, SerializeComposite)]
+        #[amqp_contract(code = "0x00:0x13", encoding = "list")]
+        struct Foo {
+            a: i32,
+        }
+
+        let val = Array::from(vec![Foo { a: 1 }, Foo { a: 2 }]);
+        let expected = vec![
+            EncodingCodes::Array8 as u8,
+            1 + 4 + 10 + 10, // count, constructor and elements
+            2,               // count
+            EncodingCodes::DescribedType as u8,
+            EncodingCodes::SmallUlong as u8,
+            0x13,
+            EncodingCodes::List32 as u8,
+            0,
+            0,
+            0,
+            6, // size
+            0,
+            0,
+            0,
+            1, // count
+            EncodingCodes::SmallInt as u8,
+            1,
+            0,
+            0,
+            0,
+            6, // size
+            0,
+            0,
+            0,
+            1, // count
+            EncodingCodes::SmallInt as u8,
+            2,
+        ];
+        assert_array_encoding(val, &expected);
     }
 
     #[test]

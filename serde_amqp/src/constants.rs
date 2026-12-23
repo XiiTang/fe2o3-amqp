@@ -1,6 +1,11 @@
 // Public constants that are also used in derive macros
 #[doc(hidden)]
 pub const DESCRIBED_BASIC: &str = "AMQP1.0_DESCRIBED_BASIC";
+/// Like [`DESCRIBED_BASIC`], for a sequence of described sections whose number is not known
+/// in advance, such as the sections of a message. They are read until the visitor stops or
+/// the input ends.
+#[doc(hidden)]
+pub const DESCRIBED_SECTIONS: &str = "AMQP1.0_DESCRIBED_SECTIONS";
 #[doc(hidden)]
 pub const DESCRIBED_LIST: &str = "AMQP1.0_DESCRIBED_LIST";
 #[doc(hidden)]

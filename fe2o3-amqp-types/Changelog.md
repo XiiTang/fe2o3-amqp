@@ -1,5 +1,16 @@
 # Change Log
 
+## Unreleased
+
+1. Fixed decoding a message whose `data` or `amqp-sequence` sections use more than one
+   descriptor encoding, for example the code `0x75` for some and the symbol
+   `amqp:data:binary` for others. Each change of encoding started a new batch that replaced
+   the earlier sections. The message was also read as at most seven pairs of descriptor and
+   section, so the sections after that, such as the footer, were not read. Consecutive parts
+   are now appended to one body through the new provided method
+   `DeserializableBody::append_section`, and a message is read until its last section. This
+   requires the `DESCRIBED_SECTIONS` constant of `serde_amqp`.
+
 ## 0.18.0
 
 1. Bumped the version to "0.18.0" to match the updated `fe2o3-amqp`. This crate has no

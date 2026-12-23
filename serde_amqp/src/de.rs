@@ -9,7 +9,8 @@ use std::convert::TryInto;
 use crate::{
     __constants::{
         ARRAY, DECIMAL128, DECIMAL32, DECIMAL64, DESCRIBED_BASIC, DESCRIBED_LIST, DESCRIBED_MAP,
-        DESCRIPTOR, LAZY_VALUE, SYMBOL, SYMBOL_REF, TIMESTAMP, TRANSPARENT_VEC, UUID, VALUE,
+        DESCRIBED_SECTIONS, DESCRIPTOR, LAZY_VALUE, SYMBOL, SYMBOL_REF, TIMESTAMP, TRANSPARENT_VEC,
+        UUID, VALUE,
     },
     descriptor::PeekDescriptor,
     error::Error,
@@ -1159,6 +1160,9 @@ where
         let result = if name == DESCRIBED_BASIC {
             self.struct_encoding = StructEncoding::DescribedBasic;
             visitor.visit_seq(DescribedAccess::basic(self, fields.len() as u32))
+        } else if name == DESCRIBED_SECTIONS {
+            self.struct_encoding = StructEncoding::DescribedBasic;
+            visitor.visit_seq(DescribedAccess::basic(self, u32::MAX))
         } else if name == DESCRIBED_LIST {
             self.struct_encoding = StructEncoding::DescribedList;
             visitor.visit_seq(DescribedAccess::list(self))

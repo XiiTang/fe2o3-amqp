@@ -5,6 +5,9 @@
 1. Fixed panics and length wrapping when deserializing malformed `list`/`map`/
    `array` encodings. Wire-declared sizes and counts are now checked and return
    `Error::InvalidLength` instead of overflowing (issue #427).
+2. Added the hidden constant `__constants::DESCRIBED_SECTIONS`, which deserializes a sequence
+   of described sections without a fixed number of elements. `fe2o3-amqp-types` uses it for
+   `Message`.
 
 ## 0.18.0
 

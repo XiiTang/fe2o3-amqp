@@ -146,7 +146,17 @@ pub trait TransposeOption<'de, To: FromBody<'de>>: BodySection + Sized {
 /// 5. [`Batch<AmqpSequence>`]
 /// 6. [`Batch<Data>`]
 /// 7. `Option<B> where B: DeserializableBody`
-pub trait DeserializableBody<'de>: Deserialize<'de> + BodySection {}
+pub trait DeserializableBody<'de>: Deserialize<'de> + BodySection {
+    /// Append `next`, the following body section of the same message, to `self`.
+    ///
+    /// A run of `data` or `amqp-sequence` sections can arrive split into more
+    /// than one part, for example when the sender writes the descriptor of some
+    /// sections as a symbol and of others as a code. Returns `next` back if it
+    /// cannot be appended.
+    fn append_section(&mut self, next: Self) -> Result<(), Self> {
+        Err(next)
+    }
+}
 
 /// Convert the type to a `SerializableBody` which includes:
 ///
@@ -284,7 +294,17 @@ where
 
 impl<B> BodySection for Option<B> where B: BodySection {}
 
-impl<'de, B> DeserializableBody<'de> for Option<B> where B: DeserializableBody<'de> {}
+impl<'de, B> DeserializableBody<'de> for Option<B>
+where
+    B: DeserializableBody<'de>,
+{
+    fn append_section(&mut self, next: Self) -> Result<(), Self> {
+        match (self, next) {
+            (Some(body), Some(next)) => body.append_section(next).map_err(Some),
+            (_, next) => Err(next),
+        }
+    }
+}
 
 impl<T> FromEmptyBody for Option<T> {
     fn from_empty_body() -> Result<Self, serde_amqp::Error> {

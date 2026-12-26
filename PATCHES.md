@@ -1912,3 +1912,12 @@ are tracked by Boundless #1708. The draft upstream report “Retire
 queued link work on peer teardown and suppress output after End”
 awaits project-lead approval. The upstream queue and Disposition lack
 the fork's route identities, so a direct patch transplant is impractical.
+
+## Delivery numbering (Boundless #3250)
+
+The queue adaptation lost v0.18.4's independent delivery counter. Restore
+it at the common Session emission point for direct and buffered Transfers,
+including transactional work. Only first fragments consume delivery IDs.
+Window arithmetic still counts every frame. The engine regression
+`split_delivery_gets_one_delivery_id` checks both queues with a nonzero
+transfer offset and verifies the next delivery on the wire.

@@ -403,6 +403,7 @@ pub struct Session {
     pub(crate) local_state: SessionState,
     pub(crate) initial_outgoing_id: Constant<TransferNumber>,
     pub(crate) next_outgoing_id: TransferNumber,
+    pub(crate) next_outgoing_delivery_id: DeliveryNumber,
     pub(crate) incoming_window: TransferNumber,
     pub(crate) outgoing_window: TransferNumber,
     pub(crate) handle_max: Handle,
@@ -615,7 +616,8 @@ impl Session {
         let (queue_slot, route_slot) =
             queue_slot.map_or((None, None), |slots| (Some(slots.bytes), slots.route));
         if let Some(tag) = &transfer.delivery_tag {
-            let delivery_id = self.next_outgoing_id;
+            let delivery_id = self.next_outgoing_delivery_id;
+            self.next_outgoing_delivery_id = delivery_id.wrapping_add(1);
             transfer.delivery_id = Some(delivery_id);
             if transfer_queue::needs_route(&transfer) {
                 let permit = route_slot.expect("routed first Transfer owns admission");

@@ -1747,6 +1747,41 @@ pub(crate) mod detached_attachment_tests {
         }
     }
     #[tokio::test]
+    async fn split_delivery_gets_one_delivery_id() {
+        for buffered in [false, true] {
+            let mut h = harness();
+            let link = h.attach("split");
+            let room = Arc::new(Semaphore::new(3));
+            h.engine.session.remote_incoming_window = if buffered { 0 } else { 8 };
+            h.engine.session.next_outgoing_id = 42;
+            for index in 0..3 {
+                let mut frame = transfer(link.id, index, &room);
+                let LinkFrame::Transfer { performative, .. } = &mut frame else {
+                    unreachable!()
+                };
+                performative.more = index == 0;
+                performative.delivery_id = None;
+                if index == 1 {
+                    performative.delivery_tag = None;
+                }
+                h.handle(frame).await;
+            }
+            if buffered {
+                h.peer_opens_window().await;
+            }
+            for expected in [Some(0), None, Some(1)] {
+                let SessionFrameBody::Transfer { performative, .. } =
+                    h.written.try_recv().unwrap().body
+                else {
+                    panic!("expected Transfer")
+                };
+                assert_eq!(performative.delivery_id, expected);
+            }
+            assert_eq!(h.engine.session.next_outgoing_id, 45);
+        }
+    }
+
+    #[tokio::test]
     async fn session_cutoff_releases_buffered_and_queued_transfers() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for local in [true, false] {

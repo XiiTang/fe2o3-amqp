@@ -1935,3 +1935,16 @@ still enter connection failure handling. No queue or limit changes.
 Recheck upstream at the next release. The engine regression
 full_session_queues_progress_in_both_directions fills both one-slot queues
 with a pending flush and requires both directions to progress.
+
+## Park after the local End or Close (Boundless #3235)
+
+Inherited from 0.18.4, still present at df8c73b. After explicit shutdown
+drains the outgoing channel, repeatedly receiving None reschedules the
+engine until the peer answers. Select only Some frames in both main loops.
+Keep control loss, incoming frames, flush and terminal error paths intact.
+The Session room helper still returns on None. The two pattern changes
+avoid burning a worker during a slow close with little maintenance cost.
+Not reported upstream by the owner's decision. Reassess at each upgrade.
+Tests local_close_parks_until_remote_input and
+normal_end_keeps_a_crossing_accepted_result poll the waiting engine
+and check that it has not woken itself.

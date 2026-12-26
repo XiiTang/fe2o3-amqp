@@ -801,17 +801,9 @@ where
                         }
                     }
                 },
-                frame = self.outgoing_link_frames.recv() => {
-                    match frame {
-                        Some(frame) => self.on_outgoing_link_frames(frame).await,
-                        None => {
-                            // All Links and SessionHandle are dropped
-                            //
-                            // Upon ending, all link-to-session channels will be closed
-                            // first while the session is still waitint for remote end frame.
-                            Ok(Running::Continue)
-                        }
-                    }
+                // A drained output must stay disabled while waiting for the peer.
+                Some(frame) = self.outgoing_link_frames.recv() => {
+                    self.on_outgoing_link_frames(frame).await
                 }
             };
 
@@ -2577,6 +2569,8 @@ mod end_drain_tests {
             ));
             let (tx, mut outcome) = EngineOutcome::channel();
             let mut engine = tokio_test::task::spawn(h.engine.event_loop(tx));
+            tokio_test::assert_pending!(engine.poll());
+            assert!(!engine.is_woken());
             h.input
                 .send(SessionFrame::new(0u16, disposition(Role::Receiver, 2)))
                 .await

@@ -721,16 +721,9 @@ where
                         }
                     }
                 },
-                frame = self.outgoing_session_frames.recv(), if !self.write_pending => {
-                    match frame {
-                        Some(frame) => self.on_outgoing_session_frames(frame).await,
-                        None => {
-                            // Upon closing, the outgoing_session_frames channel will be closed
-                            // first while the connection may still be waiting for remote
-                            // close frame.
-                            Ok(Running::Continue)
-                        }
-                    }
+                // A drained output must stay disabled while waiting for the peer.
+                Some(frame) = self.outgoing_session_frames.recv(), if !self.write_pending => {
+                    self.on_outgoing_session_frames(frame).await
                 }
             };
 
@@ -1433,6 +1426,27 @@ mod incoming_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_close_parks_until_remote_input() {
+        let (io, _peer) = tokio::io::duplex(4096);
+        let (_control, controls) = mpsc::channel(1);
+        let (_out, outgoing) = mpsc::channel(1);
+        let mut engine = ConnectionEngine {
+            transport: Transport::bind(io, 4096, None),
+            connection: Connection::new(ConnectionState::Opened, test_open()),
+            control: controls,
+            outgoing_session_frames: outgoing,
+            heartbeat: HeartBeat::never(),
+            write_pending: false,
+            retired_allocations: Default::default(),
+        };
+        engine.on_control(ConnectionControl::Close(None)).await.unwrap();
+        let (tx, _outcome) = EngineOutcome::channel();
+        let mut task = tokio_test::task::spawn(engine.event_loop(tx));
+        tokio_test::assert_pending!(task.poll());
+        assert!(!task.is_woken());
     }
 
     #[tokio::test]

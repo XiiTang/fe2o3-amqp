@@ -56,12 +56,29 @@ pub(crate) struct LinkFlowStateInner {
     pub initial_delivery_count: SequenceNo,
     pub delivery_count: SequenceNo, // SequenceNo = u32
     pub link_credit: u32,
+    // Receiver only. Unspent credit that may still be in flight.
+    pub prior_credit: u32,
     pub available: u32,
     pub drain: bool,
     pub properties: Option<Fields>,
 }
 
 impl LinkFlowStateInner {
+    pub(crate) fn grant(&mut self, credit: u32) {
+        self.prior_credit = self.prior_credit.max(self.link_credit);
+        self.link_credit = credit;
+    }
+
+    fn remaining(&self) -> u32 {
+        self.prior_credit.max(self.link_credit)
+    }
+
+    fn spend(&mut self, count: u32) {
+        self.delivery_count = self.delivery_count.wrapping_add(count);
+        self.link_credit = self.link_credit.saturating_sub(count);
+        self.prior_credit = self.prior_credit.saturating_sub(count);
+    }
+
     pub fn as_link_flow(
         &self,
         output_handle: OutputHandle,
@@ -200,9 +217,8 @@ impl LinkFlowState<role::ReceiverMarker> {
             // Transfers already relayed count toward the sender's advance.
             let advance = delivery_count.wrapping_sub(state.delivery_count);
             if advance < (1 << 31) {
-                let spent = advance.min(state.link_credit);
-                state.delivery_count = state.delivery_count.wrapping_add(spent);
-                state.link_credit -= spent;
+                let spent = advance.min(state.remaining());
+                state.spend(spent);
             }
         }
 
@@ -263,6 +279,7 @@ impl LinkFlowState<role::ReceiverMarker> {
         // The Attach consumer diagnoses a missing count.
         if let Some(count) = count {
             let mut state = self.lock.write();
+            state.prior_credit = 0;
             state.initial_delivery_count = count;
             state.delivery_count = count;
         }
@@ -272,11 +289,10 @@ impl LinkFlowState<role::ReceiverMarker> {
     /// not enough link credit
     pub fn consume(&self, count: u32) -> Result<(), ReceiverTransferError> {
         let mut state = self.lock.write();
-        if state.link_credit < count {
+        if state.remaining() < count {
             Err(ReceiverTransferError::TransferLimitExceeded)
         } else {
-            state.delivery_count = state.delivery_count.wrapping_add(count);
-            state.link_credit = state.link_credit.saturating_sub(count);
+            state.spend(count);
             Ok(())
         }
     }
@@ -366,6 +382,26 @@ mod tests {
         };
     }
 
+    #[test]
+    fn lowered_credit_keeps_only_the_unspent_limit() {
+        let flow = LinkFlowState::receiver(LinkFlowStateInner {
+            initial_delivery_count: u32::MAX,
+            delivery_count: u32::MAX,
+            link_credit: 3,
+            prior_credit: 0,
+            available: 0,
+            drain: false,
+            properties: None,
+        });
+        flow.lock.write().grant(1);
+        flow.consume(1).unwrap();
+        assert_eq!(flow.link_credit(), 0);
+        flow.lock.write().grant(0);
+        flow.consume(2).unwrap();
+        assert_eq!(flow.lock.read().delivery_count, 2);
+        assert!(flow.consume(1).is_err());
+    }
+
     /// Waits for one credit and takes it.
     async fn consume(consumer: &SenderFlowState) -> [u8; 4] {
         loop {
@@ -381,6 +417,7 @@ mod tests {
         SenderFlowState,
     ) {
         let flow_state_inner = LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 0,

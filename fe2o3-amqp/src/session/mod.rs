@@ -1923,6 +1923,7 @@ mod tests {
             let (tx, mut receiver) = tokio::sync::mpsc::channel(4);
             let unsettled = Arc::new(Store::new(None, None).unwrap());
             let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                prior_credit: 0,
                 initial_delivery_count: 0,
                 delivery_count: 0,
                 link_credit: 4,
@@ -2012,6 +2013,7 @@ mod tests {
         let (tx, mut inbox) = tokio::sync::mpsc::channel(6);
         let unsettled = Arc::new(Store::new(None, None).unwrap());
         let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 8,

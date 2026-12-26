@@ -951,6 +951,7 @@ mod allocation_cancel_tests {
     fn relay() -> (LinkRelay<()>, mpsc::Receiver<crate::link::LinkIncomingItem>) {
         let (tx, rx) = mpsc::channel(1);
         let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 0,
@@ -1259,6 +1260,7 @@ pub(crate) mod detached_attachment_tests {
             let (tx, inbox) = mpsc::channel(4);
             self._link_inboxes.push(inbox);
             let flow = Arc::new(LinkFlowState::sender(LinkFlowStateInner {
+                prior_credit: 0,
                 initial_delivery_count: 0,
                 delivery_count: 0,
                 link_credit: 8,
@@ -1367,6 +1369,7 @@ pub(crate) mod detached_attachment_tests {
             let mut h = harness();
             let (tx, mut inbox) = mpsc::channel(1);
             let state = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                prior_credit: 0,
                 initial_delivery_count: 0,
                 delivery_count: 0,
                 link_credit: 0,
@@ -1977,6 +1980,7 @@ mod refused_transfer_tests {
         let (link_tx, mut link_rx) = mpsc::channel(2);
         let store = Arc::new(Store::new(None, None).unwrap());
         let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 2,
@@ -2194,6 +2198,7 @@ mod end_drain_tests {
 
     fn flow_state() -> LinkFlowStateInner {
         LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 8,

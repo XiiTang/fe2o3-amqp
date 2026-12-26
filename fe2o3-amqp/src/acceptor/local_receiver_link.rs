@@ -152,6 +152,7 @@ where
 
         // Create shared flow state
         let flow_state_inner = LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: remote_attach.initial_delivery_count.unwrap_or_default(),
             delivery_count: remote_attach.initial_delivery_count.unwrap_or_default(),
             link_credit: 0, // The link-credit and available variables are initialized to zero.

@@ -1540,6 +1540,7 @@ mod tests {
         let (incoming_tx, incoming_rx) = mpsc::channel::<LinkFrame>(16);
 
         let flow_state_inner = LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 0,

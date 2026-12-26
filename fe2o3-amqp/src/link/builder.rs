@@ -592,6 +592,7 @@ where
     fn create_flow_state_containers(&mut self) -> (SenderRelayFlowState, SenderFlowState) {
         // Create shared link flow state
         let flow_state_inner = LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: self.initial_delivery_count,
             delivery_count: self.initial_delivery_count,
             link_credit: 0, // The link-credit and available variables are initialized to zero.
@@ -730,6 +731,7 @@ where
     fn create_flow_state_containers(&mut self) -> (ReceiverRelayFlowState, ReceiverFlowState) {
         // Create shared link flow state
         let flow_state_inner = LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: self.initial_delivery_count,
             delivery_count: self.initial_delivery_count,
             link_credit: 0, // The link-credit and available variables are initialized to zero.

@@ -104,6 +104,7 @@ where
         let (incoming_tx, mut incoming_rx) = mpsc::channel(capacity);
 
         let flow_state_inner = LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: self.initial_delivery_count,
             delivery_count: self.initial_delivery_count,
             link_credit: 0,

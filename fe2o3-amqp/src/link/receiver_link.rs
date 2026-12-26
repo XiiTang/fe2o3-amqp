@@ -484,7 +484,7 @@ impl<T> ReceiverLink<T> {
         match (link_credit, drain) {
             (Some(link_credit), Some(drain)) => {
                 let mut guard = self.flow_state.lock.write();
-                guard.link_credit = link_credit;
+                guard.grant(link_credit);
                 guard.drain = drain;
 
                 let properties = if include_properties {
@@ -510,7 +510,7 @@ impl<T> ReceiverLink<T> {
             }
             (Some(link_credit), None) => {
                 let mut guard = self.flow_state.lock.write();
-                guard.link_credit = link_credit;
+                guard.grant(link_credit);
 
                 let properties = if include_properties {
                     guard.properties.clone()
@@ -1038,6 +1038,7 @@ mod tests {
         local.insert(tag, receiver_delivery::ReceiverDelivery::new(None));
         let store = Arc::new(unsettled_store::Store::new(Some(local), None).unwrap());
         let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 1,
@@ -1093,6 +1094,7 @@ mod tests {
             }
             let map = Arc::new(unsettled_store::Store::new(Some(local), None).unwrap());
             let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+                prior_credit: 0,
                 initial_delivery_count: 0,
                 delivery_count: 0,
                 link_credit: 1,
@@ -1151,6 +1153,7 @@ mod tests {
             unsettled_store::Store::new(Some(local), Some(UnsettledLimits::new(2, 32))).unwrap(),
         );
         let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 1,

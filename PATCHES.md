@@ -1948,3 +1948,17 @@ Not reported upstream by the owner's decision. Reassess at each upgrade.
 Tests local_close_parks_until_remote_input and
 normal_end_keeps_a_crossing_accepted_result poll the waiting engine
 and check that it has not woken itself.
+
+## Receiver credit reductions (Boundless #3241)
+
+Inherited from 0.18.4 and present at df8c73b. Moving consumption to
+the relay for #2544 kept the upstream check against the latest grant.
+AMQP 1.0 §2.6.10 permits transfers already in flight after a pause.
+Keep the largest unspent grant under the flow lock and charge both
+limits for a delivery or sender count advance. Advertise only the
+latest credit. A Flow has no grant identifier, so do not guess which
+update crossed a sender Flow. Reset the allowance at Attach.
+One extra counter and initializers avoid losing settled messages.
+Regression lowered_credit_keeps_only_the_unspent_limit covers a
+reduction, pause, wrap and overrun. Not reported upstream by the
+owner's decision. Reassess with upstream credit handling on upgrade.

@@ -1414,6 +1414,7 @@ mod tests {
 
         let notifier = Arc::new(Notify::new());
         let state = LinkFlowState::sender(LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 0,
@@ -1448,6 +1449,7 @@ mod incoming_identity_tests {
             for abort in [Some(0), Some(1), None] {
                 let (tx, mut rx) = mpsc::channel(4);
                 let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                    prior_credit: 0,
                     initial_delivery_count: u32::MAX,
                     delivery_count: u32::MAX,
                     link_credit: 3,
@@ -1531,6 +1533,7 @@ mod incoming_identity_tests {
             let (tx, mut frames) = mpsc::channel(8);
             let store = Arc::new(unsettled_store::Store::new(None, Some(limits)).unwrap());
             let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+                prior_credit: 0,
                 initial_delivery_count: 0,
                 delivery_count: 0,
                 link_credit: 10,
@@ -1582,6 +1585,7 @@ mod incoming_identity_tests {
         );
         let unsettled = Arc::new(unsettled_store::Store::new(Some(messages), None).unwrap());
         let flow = Arc::new(LinkFlowState::sender(state::LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 1,
@@ -1634,6 +1638,7 @@ mod incoming_identity_tests {
             let (tx, mut input) = mpsc::channel(8);
             let unsettled = Arc::new(unsettled_store::Store::new(None, None).unwrap());
             let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+                prior_credit: 0,
                 initial_delivery_count: 0,
                 delivery_count: 0,
                 link_credit: 4,
@@ -1705,6 +1710,7 @@ mod incoming_identity_tests {
                     .unwrap();
             }
             let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+                prior_credit: 0,
                 initial_delivery_count: 0,
                 delivery_count: 0,
                 link_credit: 4,
@@ -1749,6 +1755,7 @@ mod detach_admission_tests {
 
     fn attached_link() -> ReceiverLink<fe2o3_amqp_types::messaging::Target> {
         let flow = Arc::new(LinkFlowState::receiver(state::LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit: 1,

@@ -1299,7 +1299,7 @@ impl ReceiverDisposer {
                 let handle: Handle = attachment.handle.into();
                 let delivery_count = {
                     let mut guard = self.flow_state.lock.write();
-                    guard.link_credit = max_credit;
+                    guard.grant(max_credit);
                     guard.drain = false;
                     guard.delivery_count
                 };
@@ -4068,6 +4068,7 @@ mod tests {
 
     fn make_flow_state(link_credit: u32) -> ReceiverFlowState {
         Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
+            prior_credit: 0,
             initial_delivery_count: 0,
             delivery_count: 0,
             link_credit,

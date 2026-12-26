@@ -297,6 +297,38 @@ where
         Ok(())
     }
 
+    // The connection is the sole writer to a Session's incoming queue.
+    // Its reader may itself be waiting to enqueue several outgoing frames.
+    // Keep that FIFO moving without reading a second incoming frame. Leave
+    // route removal and closed-receiver handling to the original dispatch.
+    async fn await_session_room(
+        &mut self,
+        channel: IncomingChannel,
+    ) -> Result<(), ConnectionInnerError> {
+        let Some(tx) = self
+            .connection
+            .session_tx_by_incoming_channel(channel)
+            .filter(|tx| tx.capacity() == 0)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.reserve() => return Ok(()),
+                result = self.transport.flush(), if self.write_pending => {
+                    result?;
+                    self.write_pending = false;
+                }
+                frame = self.outgoing_session_frames.recv(), if !self.write_pending => {
+                    let Some(frame) = frame else { return Ok(()) };
+                    self.on_outgoing_session_frames(frame).await?;
+                }
+            }
+        }
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "RECV", skip_all))]
     async fn on_incoming(&mut self, frame: Frame) -> Result<Running, ConnectionInnerError> {
         #[cfg(feature = "tracing")]
@@ -314,6 +346,14 @@ where
         }
 
         let Frame { channel, body } = frame;
+        if matches!(self.connection.local_state(), ConnectionState::Opened)
+            && !matches!(
+                body,
+                FrameBody::Open(_) | FrameBody::Begin(_) | FrameBody::Close(_) | FrameBody::Empty
+            )
+        {
+            self.await_session_room(IncomingChannel(channel)).await?;
+        }
         let channel = IncomingChannel(channel);
         match body {
             FrameBody::TransferRefused(_) => {
@@ -839,6 +879,68 @@ mod incoming_tests {
             .session_tx_by_incoming_channel(IncomingChannel(3))
             .unwrap()
             .same_channel(&first));
+    }
+
+    #[tokio::test]
+    async fn full_session_queues_progress_in_both_directions() {
+        use fe2o3_amqp_types::performatives::Flow;
+        let flow = || Flow {
+            next_incoming_id: Some(0),
+            incoming_window: 8,
+            next_outgoing_id: 0,
+            outgoing_window: 8,
+            handle: None,
+            delivery_count: None,
+            link_credit: None,
+            available: None,
+            drain: false,
+            echo: false,
+            properties: None,
+        };
+        let (io, peer_io) = tokio::io::duplex(128);
+        let mut peer = Transport::<_, Frame>::bind(peer_io, 512, None);
+        let (_control, controls) = mpsc::channel(1);
+        let (out, outgoing) = mpsc::channel(1);
+        let (tx, mut session) = mpsc::channel(1);
+        let mut engine = ConnectionEngine {
+            transport: Transport::bind(io, 512, None),
+            connection: Connection::new(ConnectionState::Opened, test_open()),
+            control: controls,
+            outgoing_session_frames: outgoing,
+            heartbeat: HeartBeat::never(),
+            write_pending: false,
+            retired_allocations: Default::default(),
+        };
+        let id = engine.connection.allocate_session(tx).unwrap();
+        engine
+            .on_incoming(Frame::new(3u16, FrameBody::Begin(begin_for(id.0))))
+            .await
+            .unwrap();
+        let send = || SessionFrame::new(id.0, SessionFrameBody::Flow(flow()));
+        engine.on_outgoing_session_frames(send()).await.unwrap();
+        out.try_send(send()).unwrap();
+        let forward = engine.on_incoming(Frame::new(3u16, FrameBody::Flow(flow())));
+        let reader = async {
+            out.send(send()).await.unwrap();
+            assert!(matches!(
+                session.recv().await.unwrap().body,
+                SessionFrameBody::Begin(_)
+            ));
+            assert!(matches!(
+                session.recv().await.unwrap().body,
+                SessionFrameBody::Flow(_)
+            ));
+            assert!(matches!(
+                peer.next().await.unwrap().unwrap().body,
+                FrameBody::Flow(_)
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(forward, reader);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

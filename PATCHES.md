@@ -1921,3 +1921,17 @@ including transactional work. Only first fragments consume delivery IDs.
 Window arithmetic still counts every frame. The engine regression
 `split_delivery_gets_one_delivery_id` checks both queues with a nonzero
 transfer offset and verifies the next delivery on the wire.
+
+## Duplex Session queues (Boundless #3135)
+
+Upstream v0.18.4 and the supplied transport can each wait forever
+forwarding to a full Session whose own send waits for the connection
+queue. Even after the peer reads again no task polls the write. A
+handed-off publication can lose its settlement indefinitely without a
+caller or recovery timer. While waiting for space, service the existing
+outgoing FIFO and flush without reading ahead. Preserve the original
+routing and refusal paths including End and refused Transfer. Flush errors
+still enter connection failure handling. No queue or limit changes.
+Recheck upstream at the next release. The engine regression
+full_session_queues_progress_in_both_directions fills both one-slot queues
+with a pending flush and requires both directions to progress.

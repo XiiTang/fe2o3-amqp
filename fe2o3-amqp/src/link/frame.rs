@@ -35,6 +35,9 @@ pub(crate) enum LinkFrame {
     },
     Disposition(Disposition, AttachmentId),
     Detach(Detach, AttachmentId),
+    /// Incoming to a receiver only: the peer finished the requested drain.
+    /// Holds its report slot until the receiver takes it.
+    Drained(tokio::sync::OwnedSemaphorePermit),
 
     #[cfg(feature = "transaction")]
     /// Indicating to the receiver that Txn controller side is requesting for
@@ -75,6 +78,7 @@ impl std::fmt::Debug for LinkFrame {
                 .field(arg1)
                 .finish(),
             Self::Detach(arg0, arg1) => f.debug_tuple("Detach").field(arg0).field(arg1).finish(),
+            Self::Drained(_) => f.write_str("Drained"),
             #[cfg(feature = "transaction")]
             Self::Acquisition(arg0) => f.debug_tuple("Acquisition").field(arg0).finish(),
         }

@@ -1962,3 +1962,26 @@ One extra counter and initializers avoid losing settled messages.
 Regression lowered_credit_keeps_only_the_unspent_limit covers a
 reduction, pause, wrap and overrun. Not reported upstream by the
 owner's decision. Reassess with upstream credit handling on upgrade.
+
+## The peer's answer to a drain is reported (Boundless AMQP 1.0 receivers)
+
+Upstream applies the peer's Flow to the receiver's state and reports nothing,
+so a receiver that asked for a drain cannot tell when the last delivery has
+arrived. `recv_observed` and `recv_collecting_stopped` now return
+`CreditDrained` when a Flow with `drain` set leaves no credit while a drain is
+requested. `recv` skips it. AMQP 1.0 §2.6.7 has the sender advance its
+delivery count and send its flow state after the deliveries it has, so the
+report takes its place in the link's queue behind them. The answer clears the
+local `drain` flag: one request has one report, and a later drain sends a new
+Flow. A receiver may change the flag on its own.
+
+The queue holds eight reports beside the receive window and the two places for
+Attach and Detach, so the session never waits for the receiver. A receiver that
+leaves eight untaken misses further ones. A Flow does not say which request it
+answers: when credit is raised, lowered and drained again before the answer to
+an earlier drain arrives, that answer can finish the later drain.
+
+`a_finished_drain_follows_its_deliveries_once` and
+`untaken_drain_reports_leave_the_queue_its_room` cover the order, the second
+request, the stopped session and the bound. Not reported upstream. Reassess
+with upstream flow handling on upgrade.

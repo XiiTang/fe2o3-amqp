@@ -4,6 +4,7 @@ use std::{marker::PhantomData, sync::Arc};
 
 use fe2o3_amqp_types::definitions::{Fields, SequenceNo};
 use parking_lot::RwLock;
+use tokio::sync::Semaphore;
 
 use crate::{
     endpoint::{LinkFlow, OutputHandle},
@@ -107,13 +108,19 @@ impl LinkFlowStateInner {
 #[derive(Debug)]
 pub(crate) struct LinkFlowState<R> {
     pub(crate) lock: RwLock<LinkFlowStateInner>,
+    /// Receiver only. Slots for drain reports the receiver has not taken.
+    pub(crate) drain_reports: Arc<Semaphore>,
     role: PhantomData<R>,
 }
+
+/// The most drain reports a receiver's queue holds beside its Transfers.
+pub(crate) const DRAIN_REPORTS: usize = 8;
 
 impl<R> LinkFlowState<R> {
     pub(crate) fn new(inner: LinkFlowStateInner) -> Self {
         Self {
             lock: RwLock::new(inner),
+            drain_reports: Arc::new(Semaphore::new(DRAIN_REPORTS)),
             role: PhantomData,
         }
     }
@@ -199,12 +206,13 @@ impl LinkFlowState<role::SenderMarker> {
 }
 
 impl LinkFlowState<role::ReceiverMarker> {
+    /// The answer to an echo, and whether this Flow finishes a requested drain.
     #[inline]
     pub(crate) fn on_incoming_flow(
         &self,
         flow: LinkFlow,
         output_handle: OutputHandle,
-    ) -> Option<LinkFlow> {
+    ) -> (Option<LinkFlow>, bool) {
         let mut state = self.lock.write();
 
         // delivery count
@@ -247,11 +255,17 @@ impl LinkFlowState<role::ReceiverMarker> {
         // consuming all link-credit, and send the flow state to the receiver. Only the
         // receiver can independently modify this field. The sender’s value is always the
         // last known value indicated by the receiver.
+        let drained = state.drain && flow.drain && state.link_credit == 0;
+        if drained {
+            // One request has one report, and the next drain sends a new Flow.
+            state.drain = false;
+        }
 
-        match flow.echo {
+        let echo = match flow.echo {
             true => Some(state.as_link_flow(output_handle, false, false)),
             false => None,
-        }
+        };
+        (echo, drained)
     }
 }
 

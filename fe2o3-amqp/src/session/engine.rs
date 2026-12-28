@@ -519,6 +519,7 @@ where
                 queue_slot,
             )?,
             LinkFrame::TransferLimitExceeded { .. } => unreachable!("incoming receiver error"),
+            LinkFrame::Drained(_) => unreachable!("incoming receiver report"),
             LinkFrame::Disposition(disposition, attachment) => self
                 .session
                 .on_outgoing_disposition(disposition, Some(attachment))?

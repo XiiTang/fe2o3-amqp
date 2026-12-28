@@ -79,6 +79,9 @@ impl Default for CreditMode {
 pub enum ReceiverReadStep<T> {
     /// A complete delivery from the normal receiver parser.
     Delivery(Delivery<T>),
+    /// The peer finished the drain; every delivery it sent before that has been
+    /// returned. A receiver that leaves eight of these untaken misses further ones.
+    CreditDrained,
     /// The receiver saved its fault; its owner must finish the close.
     SelfClosing,
 }
@@ -115,6 +118,8 @@ pub enum ReceiverDetachStep<T> {
 pub enum ReceiverCollectionStep<T> {
     /// A complete delivery from the normal parser.
     Delivery(Delivery<T>),
+    /// The peer finished the drain before the session stopped.
+    CreditDrained,
     /// The native queue is exhausted.
     Drained {
         /// The original session's immutable stop reason.
@@ -474,6 +479,8 @@ impl Receiver {
                         LinkStateError::IllegalState.into(),
                     ))
                 }
+                // The link is ending, so its credit no longer matters.
+                LinkFrame::Drained(_) => {}
                 LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                     unreachable!("handled by LinkRelay")
                 }
@@ -581,6 +588,7 @@ impl Receiver {
                     }
                 }
                 LinkFrame::Attach(_) => return Err(LinkStateError::IllegalState.into()),
+                LinkFrame::Drained(_) => return Ok(ReceiverCollectionStep::CreditDrained),
                 LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                     unreachable!("handled by LinkRelay")
                 }
@@ -1637,9 +1645,12 @@ where
     where
         T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
     {
-        match self.recv_observed(&mut NoopTransferObserver).await? {
-            ReceiverReadStep::Delivery(delivery) => Ok(delivery),
-            ReceiverReadStep::SelfClosing => Err(self.finish_self_close().await),
+        loop {
+            match self.recv_observed(&mut NoopTransferObserver).await? {
+                ReceiverReadStep::Delivery(delivery) => return Ok(delivery),
+                ReceiverReadStep::CreditDrained => {}
+                ReceiverReadStep::SelfClosing => return Err(self.finish_self_close().await),
+            }
         }
     }
 
@@ -1657,7 +1668,7 @@ where
                 .until_terminated(self.recv_inner(ReceiveContext::Live, observer))
                 .await?
             {
-                Ok(Some(delivery)) => return Ok(ReceiverReadStep::Delivery(delivery)),
+                Ok(Some(step)) => return Ok(step),
                 Ok(None) => {}
                 Err(ReceiveFault::Error(error)) => return Err(error),
                 Err(ReceiveFault::SelfClosing) => return Ok(ReceiverReadStep::SelfClosing),
@@ -1669,7 +1680,7 @@ where
         &mut self,
         context: ReceiveContext,
         observer: &mut O,
-    ) -> Result<Option<Delivery<T>>, ReceiveFault>
+    ) -> Result<Option<ReceiverReadStep<T>>, ReceiveFault>
     where
         T: DecodeIntoMessage<DecodeError = serde_amqp::Error> + Send,
         O: ReceiverTransferObserver + ?Sized,
@@ -1695,9 +1706,12 @@ where
                 window_slot,
                 ..
             } => {
-                self.receive_transfer(performative, payload, window_slot, context, observer)
-                    .await
+                let delivery = self
+                    .receive_transfer(performative, payload, window_slot, context, observer)
+                    .await?;
+                Ok(delivery.map(ReceiverReadStep::Delivery))
             }
+            LinkFrame::Drained(_) => Ok(Some(ReceiverReadStep::CreditDrained)),
             LinkFrame::Detach(detach, _) => {
                 let closed = detach.closed;
                 let error = match self.link.apply_remote_detach_outcome(detach) {
@@ -5643,6 +5657,121 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// The peer's answer to a drain follows the deliveries it sent first, once
+    /// for each request, and an answer that leaves newer credit is not one.
+    #[tokio::test]
+    async fn a_finished_drain_follows_its_deliveries_once() {
+        use fe2o3_amqp_types::messaging::Body;
+        let answer = |delivery_count| LinkFlow {
+            delivery_count: Some(delivery_count),
+            link_credit: Some(0),
+            drain: true,
+            ..Default::default()
+        };
+        let (inner, _session, _output, tx) = make_receiver_inner_with_channels(4096);
+        let mut receiver = Receiver { inner };
+        receiver.inner.credit_mode = CreditMode::Manual;
+        receiver.inner.link.flow_state = make_flow_state(10);
+        let flow = receiver.inner.link.flow_state.clone();
+        let mut relay = crate::link::LinkRelay::new_receiver(
+            tx,
+            flow.clone(),
+            receiver.inner.link.unsettled.clone(),
+            ReceiverSettleMode::First,
+        )
+        .with_output_handle(receiver.inner.link.output_handle.clone().unwrap());
+        relay
+            .on_incoming_transfer(
+                make_incoming_transfer(1, Some(vec![1]), false, true),
+                encoded_message_payload("last"),
+                None,
+            )
+            .await
+            .unwrap();
+        // Not asked for.
+        relay.on_incoming_flow(answer(1)).await.unwrap();
+        receiver.drain().await.unwrap();
+        relay.on_incoming_flow(answer(10)).await.unwrap();
+        relay.on_incoming_flow(answer(10)).await.unwrap();
+        assert_eq!(flow.link_credit(), 0);
+        let mut progress = Progress::default();
+        assert!(matches!(
+            receiver
+                .recv_observed::<Body<serde_amqp::Value>, _>(&mut progress)
+                .await
+                .unwrap(),
+            ReceiverReadStep::Delivery(_)
+        ));
+        assert!(matches!(
+            receiver
+                .recv_observed::<Body<serde_amqp::Value>, _>(&mut progress)
+                .await
+                .unwrap(),
+            ReceiverReadStep::CreditDrained
+        ));
+        assert!(receiver.inner.incoming.is_empty());
+
+        // An answer to the first drain that arrives after more credit and a
+        // second drain leaves credit, so it does not finish the second one.
+        receiver.set_credit(5).await.unwrap();
+        receiver.drain().await.unwrap();
+        relay.on_incoming_flow(answer(10)).await.unwrap();
+        assert!(receiver.inner.incoming.is_empty());
+        relay.on_incoming_flow(answer(15)).await.unwrap();
+        // The session stopped before the report was taken.
+        receiver
+            .inner
+            .link
+            .session_stop_reason
+            .set(SessionStopReason::Stopped)
+            .unwrap();
+        drop(relay);
+        assert!(matches!(
+            receiver
+                .recv_collecting_stopped::<Body<serde_amqp::Value>, _>(&mut progress)
+                .await
+                .unwrap(),
+            ReceiverCollectionStep::CreditDrained
+        ));
+        assert!(matches!(
+            receiver
+                .recv_collecting_stopped::<Body<serde_amqp::Value>, _>(&mut progress)
+                .await
+                .unwrap(),
+            ReceiverCollectionStep::Drained { .. }
+        ));
+    }
+
+    /// Reports the receiver leaves untaken never hold the session or the room
+    /// of its Transfers.
+    #[tokio::test]
+    async fn untaken_drain_reports_leave_the_queue_its_room() {
+        let (tx, mut rx) = mpsc::channel(crate::link::state::DRAIN_REPORTS + 1);
+        let flow = make_flow_state(0);
+        let unsettled = Arc::new(crate::link::unsettled_store::Store::new(None, None).unwrap());
+        let mut relay = crate::link::LinkRelay::new_receiver(
+            tx.clone(),
+            flow.clone(),
+            unsettled,
+            ReceiverSettleMode::First,
+        )
+        .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+        let answer = || LinkFlow {
+            link_credit: Some(0),
+            drain: true,
+            ..Default::default()
+        };
+        for _ in 0..crate::link::state::DRAIN_REPORTS + 1 {
+            flow.lock.write().drain = true;
+            relay.on_incoming_flow(answer()).await.unwrap();
+        }
+        assert_eq!(tx.capacity(), 1);
+        assert!(matches!(rx.try_recv(), Ok(LinkFrame::Drained(_))));
+        flow.lock.write().drain = true;
+        relay.on_incoming_flow(answer()).await.unwrap();
+        assert_eq!(tx.capacity(), 1);
     }
 
     /// A resumed delivery present in the local unsettled map is delivered.

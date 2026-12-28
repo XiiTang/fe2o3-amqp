@@ -939,13 +939,22 @@ impl LinkRelay<OutputAttachment> {
                 Ok(ret.map(|flow| (flow, output_handle.id)))
             }
             LinkRelay::Receiver {
+                tx,
                 flow_state,
                 output_handle,
                 unsettled,
                 ..
             } => {
                 unsettled.check()?;
-                let ret = flow_state.on_incoming_flow(flow, output_handle.handle.clone());
+                let (ret, drained) =
+                    flow_state.on_incoming_flow(flow, output_handle.handle.clone());
+                if drained {
+                    // The queue keeps the report behind the Transfers that came
+                    // first, in room of its own, so the session never waits here.
+                    if let Ok(slot) = flow_state.drain_reports.clone().try_acquire_owned() {
+                        let _ = tx.try_send(LinkFrame::Drained(slot));
+                    }
+                }
                 Ok(ret.map(|flow| (flow, output_handle.id)))
             }
         }

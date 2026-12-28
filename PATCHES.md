@@ -1975,15 +1975,27 @@ report takes its place in the link's queue behind them. The answer clears the
 local `drain` flag: one request has one report, and a later drain sends a new
 Flow. A receiver may change the flag on its own.
 
-Every finished drain is reported. Drains with no Transfer between them share
-one untaken report, which counts them. The queue therefore holds at most one
-report before its Transfers and one after each, and gets that room beside the
-receive window, Attach and Detach. The session never waits for the receiver,
-nothing is dropped and the receive window is the only bound. A Flow does not say which request it
-answers: when credit is raised, lowered and drained again before the answer to
-an earlier drain arrives, that answer can finish the later drain.
+The count of a finished drain can lie half the serial range or more ahead when
+the credit was that large. RFC 1982 leaves such a pair without an order, so an
+ordinary Flow still ignores it. A drain ends at a delivery-limit the receiver
+granted, so the answer to one counts when it is exactly at the present or the
+largest unspent earlier grant.
 
-`a_finished_drain_follows_its_deliveries_once` and
+A drain can finish between the Transfers of one delivery. The report then waits
+for the last Transfer or the abort. A link that ends first reports no drain.
+
+Drains with no Transfer between them share one untaken report, which counts
+them up to `u32::MAX`. The queue therefore holds at most one report before its
+Transfers and one after each, and gets that room beside the receive window,
+Attach and Detach. The session never waits for the receiver and no report is
+dropped. A Flow does not say which request it answers: when credit is raised,
+lowered and drained again before the answer to an earlier drain arrives, that
+answer can finish the later drain.
+
+`a_finished_drain_follows_its_deliveries_once`,
+`a_finished_drain_waits_for_the_open_delivery`,
+`a_drain_answer_at_the_granted_limit_completes_at_any_credit`,
+`a_drain_answer_at_an_earlier_larger_limit_completes` and
 `untaken_drains_are_counted_between_transfers` cover the order, the second
-request, the stopped session, the count and the room. Not reported upstream. Reassess
-with upstream flow handling on upgrade.
+request, the stopped session, the count and the room. Not reported upstream.
+Reassess with upstream flow handling on upgrade.

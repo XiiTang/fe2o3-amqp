@@ -5757,6 +5757,100 @@ mod tests {
         ));
     }
 
+    /// A drain finished between the Transfers of one delivery is reported once
+    /// the delivery is complete, aborted or refused, also after the session
+    /// stopped.
+    #[tokio::test]
+    async fn a_finished_drain_waits_for_the_open_delivery() {
+        use fe2o3_amqp_types::messaging::Body;
+        for case in ["complete", "aborted", "refused", "stopped"] {
+            let (inner, _session, _output, tx) = make_receiver_inner_with_channels(4096);
+            let mut receiver = Receiver { inner };
+            receiver.inner.credit_mode = CreditMode::Manual;
+            receiver.inner.link.flow_state = make_flow_state(u32::from(case != "refused"));
+            let flow = receiver.inner.link.flow_state.clone();
+            let mut relay = crate::link::LinkRelay::new_receiver(
+                tx,
+                flow.clone(),
+                receiver.inner.link.unsettled.clone(),
+                ReceiverSettleMode::First,
+            )
+            .with_output_handle(receiver.inner.link.output_handle.clone().unwrap());
+            let payload = encoded_message_payload("fragments");
+            relay
+                .on_incoming_transfer(
+                    make_incoming_transfer(1, Some(vec![1]), true, true),
+                    payload.slice(..3),
+                    None,
+                )
+                .await
+                .unwrap();
+            flow.lock.write().drain = true;
+            let count = flow.lock.read().delivery_count;
+            relay
+                .on_incoming_flow(LinkFlow {
+                    delivery_count: Some(count),
+                    link_credit: Some(0),
+                    drain: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(receiver.inner.incoming.len(), 1, "{case}");
+            let mut last = make_incoming_transfer(1, None, false, true);
+            last.message_format = None;
+            last.aborted = case == "aborted";
+            relay
+                .on_incoming_transfer(last, payload.slice(3..), None)
+                .await
+                .unwrap();
+            assert_eq!(receiver.inner.incoming.len(), 3, "{case}");
+            let mut progress = Progress::default();
+            if case == "stopped" {
+                receiver
+                    .inner
+                    .link
+                    .session_stop_reason
+                    .set(SessionStopReason::Stopped)
+                    .unwrap();
+                drop(relay);
+                assert!(matches!(
+                    receiver
+                        .recv_collecting_stopped::<Body<serde_amqp::Value>, _>(&mut progress)
+                        .await
+                        .unwrap(),
+                    ReceiverCollectionStep::Delivery(_)
+                ));
+                assert!(matches!(
+                    receiver
+                        .recv_collecting_stopped::<Body<serde_amqp::Value>, _>(&mut progress)
+                        .await
+                        .unwrap(),
+                    ReceiverCollectionStep::CreditDrained { count: 1 }
+                ));
+                continue;
+            }
+            if case != "aborted" {
+                let step = receiver
+                    .recv_observed::<Body<serde_amqp::Value>, _>(&mut progress)
+                    .await;
+                match case {
+                    "complete" => assert!(matches!(step, Ok(ReceiverReadStep::Delivery(_)))),
+                    _ => assert!(matches!(step, Err(RecvError::TransferLimitExceeded))),
+                }
+            }
+            assert!(
+                matches!(
+                    receiver
+                        .recv_observed::<Body<serde_amqp::Value>, _>(&mut progress)
+                        .await,
+                    Ok(ReceiverReadStep::CreditDrained { count: 1 })
+                ),
+                "{case}"
+            );
+        }
+    }
+
     /// Every finished drain is counted where it happened, in a queue with room
     /// for one report before the Transfers and one after each.
     #[tokio::test]
@@ -5806,9 +5900,13 @@ mod tests {
             assert_eq!(report.take(), 20);
         }
         // Once taken, and once dropped with its queue, a report is a new one.
-        assert_eq!(flow.report_drain().unwrap().take(), 1);
-        drop(flow.report_drain().unwrap());
-        assert_eq!(flow.report_drain().unwrap().take(), 1);
+        let report = || {
+            flow.hold_drain();
+            flow.report_drains()
+        };
+        assert_eq!(report().unwrap().take(), 1);
+        drop(report().unwrap());
+        assert_eq!(report().unwrap().take(), 1);
         assert!(rx.try_recv().is_err());
     }
 

@@ -113,9 +113,17 @@ impl LinkFlowStateInner {
 #[derive(Debug)]
 pub(crate) struct LinkFlowState<R> {
     pub(crate) lock: RwLock<LinkFlowStateInner>,
-    /// Receiver only. The untaken drain report at the end of the link's queue.
-    drain_report: Mutex<Option<Arc<AtomicU32>>>,
+    drain_reports: Mutex<DrainReports>,
     role: PhantomData<R>,
+}
+
+/// Receiver only. The drains the peer finished and the link's queue.
+#[derive(Debug, Default)]
+struct DrainReports {
+    /// The count of the untaken report that ends the queue.
+    last: Option<Arc<AtomicU32>>,
+    /// Drains finished while a delivery still lacks its last Transfer.
+    held: u32,
 }
 
 /// How many drains the peer finished at this place in the link's queue.
@@ -139,7 +147,7 @@ impl<R> LinkFlowState<R> {
     pub(crate) fn new(inner: LinkFlowStateInner) -> Self {
         Self {
             lock: RwLock::new(inner),
-            drain_report: Mutex::new(None),
+            drain_reports: Mutex::default(),
             role: PhantomData,
         }
     }
@@ -240,10 +248,17 @@ impl LinkFlowState<role::ReceiverMarker> {
         // value from the sender and any subsequent messages received on the link. Note that,
         // despite its name, the delivery-count is not a count but a sequence number
         // initialized at an arbitrary point by the sender.
+        let answers_drain =
+            state.drain && flow.drain && flow.link_credit.map_or(true, |credit| credit == 0);
         if let Some(delivery_count) = flow.delivery_count {
             // Transfers already relayed count toward the sender's advance.
             let advance = delivery_count.wrapping_sub(state.delivery_count);
-            if advance < (1 << 31) {
+            // Serial numbers cannot order an advance of half their range or
+            // more. A drain ends at a delivery-limit this receiver granted, so
+            // there an advance of exactly that much is the answer.
+            let at_limit =
+                answers_drain && (advance == state.link_credit || advance == state.prior_credit);
+            if advance < (1 << 31) || at_limit {
                 let spent = advance.min(state.remaining());
                 state.spend(spent);
             }
@@ -274,7 +289,7 @@ impl LinkFlowState<role::ReceiverMarker> {
         // consuming all link-credit, and send the flow state to the receiver. Only the
         // receiver can independently modify this field. The sender’s value is always the
         // last known value indicated by the receiver.
-        let drained = state.drain && flow.drain && state.link_credit == 0;
+        let drained = answers_drain && state.link_credit == 0;
         if drained {
             // One request has one report, and the next drain sends a new Flow.
             state.drain = false;
@@ -315,31 +330,43 @@ impl LinkFlowState<role::ReceiverMarker> {
             state.prior_credit = 0;
             state.initial_delivery_count = count;
             state.delivery_count = count;
+            // A delivery the previous attachment left open takes them with it.
+            self.drain_reports.lock().held = 0;
         }
     }
 
-    /// The report to queue for a finished drain, or none when it joined the one
-    /// that still ends the queue.
-    pub(crate) fn report_drain(&self) -> Option<DrainReport> {
-        let mut last = self.drain_report.lock();
-        let joined = last.as_ref().is_some_and(|count| {
+    /// Keep a finished drain until the queue may report it.
+    pub(crate) fn hold_drain(&self) {
+        let mut reports = self.drain_reports.lock();
+        reports.held = reports.held.saturating_add(1);
+    }
+
+    /// The report to queue once no delivery lacks its last Transfer. None when
+    /// no drain finished, or when it joined the report that still ends the queue.
+    pub(crate) fn report_drains(&self) -> Option<DrainReport> {
+        let mut reports = self.drain_reports.lock();
+        let held = std::mem::take(&mut reports.held);
+        if held == 0 {
+            return None;
+        }
+        let joined = reports.last.as_ref().is_some_and(|count| {
             count
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    (count != 0).then(|| count.saturating_add(1))
+                    (count != 0).then(|| count.saturating_add(held))
                 })
                 .is_ok()
         });
         if joined {
             return None;
         }
-        let count = Arc::new(AtomicU32::new(1));
-        *last = Some(count.clone());
+        let count = Arc::new(AtomicU32::new(held));
+        reports.last = Some(count.clone());
         Some(DrainReport(count))
     }
 
     /// A Transfer enters the queue, so a later drain needs a report behind it.
     pub(crate) fn follow_with_transfer(&self) {
-        self.drain_report.lock().take();
+        self.drain_reports.lock().last = None;
     }
 
     /// Consume one link credit if available. Returns an error if there is
@@ -456,6 +483,74 @@ mod tests {
         flow.lock.write().grant(0);
         flow.consume(2).unwrap();
         assert_eq!(flow.lock.read().delivery_count, 2);
+        assert!(flow.consume(1).is_err());
+    }
+
+    #[test]
+    fn a_drain_answer_at_the_granted_limit_completes_at_any_credit() {
+        use crate::endpoint::{LinkFlow, OutputHandle};
+        for start in [0, 7, u32::MAX] {
+            for credit in [1, (1 << 31) - 1, 1 << 31, (1 << 31) + 1, u32::MAX] {
+                let state = |draining| {
+                    let flow = LinkFlowState::receiver(LinkFlowStateInner {
+                        initial_delivery_count: start,
+                        delivery_count: start,
+                        link_credit: credit,
+                        prior_credit: 0,
+                        available: 0,
+                        drain: draining,
+                        properties: None,
+                    });
+                    move |advance: u32, drain| {
+                        let answer = LinkFlow {
+                            delivery_count: Some(start.wrapping_add(advance)),
+                            link_credit: Some(0),
+                            drain,
+                            ..Default::default()
+                        };
+                        let drained = flow.on_incoming_flow(answer, OutputHandle(0)).1;
+                        (drained, flow.link_credit())
+                    }
+                };
+                assert_eq!(state(true)(credit, true), (true, 0), "{start}/{credit}");
+                // A part of the credit leaves the rest, or changes nothing when
+                // serial numbers cannot tell it from an older count.
+                let partial = credit - 1;
+                let left = if partial < 1 << 31 { 1 } else { credit };
+                assert_eq!(state(true)(partial, true), (false, left));
+                // An older count and a Flow that answers no drain keep the
+                // ordinary serial comparison.
+                if credit < u32::MAX - 1 {
+                    assert_eq!(state(true)(u32::MAX - 1, true), (false, credit));
+                }
+                let left = if credit < 1 << 31 { 0 } else { credit };
+                assert_eq!(state(true)(credit, false), (false, left));
+                assert_eq!(state(false)(credit, true), (false, left));
+            }
+        }
+    }
+
+    #[test]
+    fn a_drain_answer_at_an_earlier_larger_limit_completes() {
+        use crate::endpoint::{LinkFlow, OutputHandle};
+        let flow = LinkFlowState::receiver(LinkFlowStateInner {
+            initial_delivery_count: 0,
+            delivery_count: 0,
+            link_credit: 1 << 31,
+            prior_credit: 0,
+            available: 0,
+            drain: false,
+            properties: None,
+        });
+        flow.lock.write().grant(5);
+        flow.lock.write().drain = true;
+        let answer = LinkFlow {
+            delivery_count: Some(1 << 31),
+            link_credit: Some(0),
+            drain: true,
+            ..Default::default()
+        };
+        assert!(flow.on_incoming_flow(answer, OutputHandle(0)).1);
         assert!(flow.consume(1).is_err());
     }
 

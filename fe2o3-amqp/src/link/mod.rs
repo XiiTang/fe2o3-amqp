@@ -880,6 +880,15 @@ pub(crate) enum RouteChange {
     Retire(DeliveryNumber, DeliveryTag),
 }
 
+/// Queue the finished drains behind the Transfers that came first. There is at
+/// most one report after each, and the queue has room for that, so only a
+/// dropped receiver refuses it.
+fn queue_drain_report(tx: &mpsc::Sender<LinkIncomingItem>, flow_state: &ReceiverRelayFlowState) {
+    if let Some(report) = flow_state.report_drains() {
+        let _ = tx.try_send(LinkFrame::Drained(report));
+    }
+}
+
 impl LinkRelay<OutputAttachment> {
     pub(crate) fn attachment_id(&self) -> crate::endpoint::AttachmentId {
         match self {
@@ -943,17 +952,18 @@ impl LinkRelay<OutputAttachment> {
                 flow_state,
                 output_handle,
                 unsettled,
+                more,
+                discarding,
                 ..
             } => {
                 unsettled.check()?;
                 let (ret, drained) =
                     flow_state.on_incoming_flow(flow, output_handle.handle.clone());
                 if drained {
-                    // The report stays behind the Transfers that came first.
-                    // There is at most one after each, and the queue has room
-                    // for that, so only a dropped receiver refuses it.
-                    if let Some(report) = flow_state.report_drain() {
-                        let _ = tx.try_send(LinkFrame::Drained(report));
+                    flow_state.hold_drain();
+                    // A delivery that lacks its last Transfer came first.
+                    if !*more && !*discarding {
+                        queue_drain_report(tx, flow_state);
                     }
                 }
                 Ok(ret.map(|flow| (flow, output_handle.id)))
@@ -1080,6 +1090,9 @@ impl LinkRelay<OutputAttachment> {
                         }))
                         .await?
                         .map_err(|_| LinkRelayError::UnattachedHandle)?;
+                    if !*discarding {
+                        queue_drain_report(tx, flow_state);
+                    }
                     return Ok(None);
                 }
                 // A mismatched continuation ID belongs to the existing
@@ -1145,6 +1158,9 @@ impl LinkRelay<OutputAttachment> {
                     }))
                     .await?
                     .map_err(|_| LinkRelayError::UnattachedHandle)?;
+                if !*more {
+                    queue_drain_report(tx, flow_state);
+                }
                 Ok(change)
             }
         }

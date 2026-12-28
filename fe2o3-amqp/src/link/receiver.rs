@@ -79,9 +79,13 @@ impl Default for CreditMode {
 pub enum ReceiverReadStep<T> {
     /// A complete delivery from the normal receiver parser.
     Delivery(Delivery<T>),
-    /// The peer finished the drain; every delivery it sent before that has been
-    /// returned. A receiver that leaves eight of these untaken misses further ones.
-    CreditDrained,
+    /// The peer finished as many drains as `count`; every delivery it sent before
+    /// that has been returned. Drains with no Transfer between them count in one
+    /// step while it is untaken.
+    CreditDrained {
+        /// Drains finished here, at least one.
+        count: u32,
+    },
     /// The receiver saved its fault; its owner must finish the close.
     SelfClosing,
 }
@@ -118,8 +122,11 @@ pub enum ReceiverDetachStep<T> {
 pub enum ReceiverCollectionStep<T> {
     /// A complete delivery from the normal parser.
     Delivery(Delivery<T>),
-    /// The peer finished the drain before the session stopped.
-    CreditDrained,
+    /// The peer finished as many drains as `count` before the session stopped.
+    CreditDrained {
+        /// Drains finished here, at least one.
+        count: u32,
+    },
     /// The native queue is exhausted.
     Drained {
         /// The original session's immutable stop reason.
@@ -588,7 +595,11 @@ impl Receiver {
                     }
                 }
                 LinkFrame::Attach(_) => return Err(LinkStateError::IllegalState.into()),
-                LinkFrame::Drained(_) => return Ok(ReceiverCollectionStep::CreditDrained),
+                LinkFrame::Drained(report) => {
+                    return Ok(ReceiverCollectionStep::CreditDrained {
+                        count: report.take(),
+                    })
+                }
                 LinkFrame::Flow(..) | LinkFrame::Disposition(..) => {
                     unreachable!("handled by LinkRelay")
                 }
@@ -1648,7 +1659,7 @@ where
         loop {
             match self.recv_observed(&mut NoopTransferObserver).await? {
                 ReceiverReadStep::Delivery(delivery) => return Ok(delivery),
-                ReceiverReadStep::CreditDrained => {}
+                ReceiverReadStep::CreditDrained { .. } => {}
                 ReceiverReadStep::SelfClosing => return Err(self.finish_self_close().await),
             }
         }
@@ -1711,7 +1722,9 @@ where
                     .await?;
                 Ok(delivery.map(ReceiverReadStep::Delivery))
             }
-            LinkFrame::Drained(_) => Ok(Some(ReceiverReadStep::CreditDrained)),
+            LinkFrame::Drained(report) => Ok(Some(ReceiverReadStep::CreditDrained {
+                count: report.take(),
+            })),
             LinkFrame::Detach(detach, _) => {
                 let closed = detach.closed;
                 let error = match self.link.apply_remote_detach_outcome(detach) {
@@ -5709,7 +5722,7 @@ mod tests {
                 .recv_observed::<Body<serde_amqp::Value>, _>(&mut progress)
                 .await
                 .unwrap(),
-            ReceiverReadStep::CreditDrained
+            ReceiverReadStep::CreditDrained { count: 1 }
         ));
         assert!(receiver.inner.incoming.is_empty());
 
@@ -5733,7 +5746,7 @@ mod tests {
                 .recv_collecting_stopped::<Body<serde_amqp::Value>, _>(&mut progress)
                 .await
                 .unwrap(),
-            ReceiverCollectionStep::CreditDrained
+            ReceiverCollectionStep::CreditDrained { count: 1 }
         ));
         assert!(matches!(
             receiver
@@ -5744,34 +5757,59 @@ mod tests {
         ));
     }
 
-    /// Reports the receiver leaves untaken never hold the session or the room
-    /// of its Transfers.
+    /// Every finished drain is counted where it happened, in a queue with room
+    /// for one report before the Transfers and one after each.
     #[tokio::test]
-    async fn untaken_drain_reports_leave_the_queue_its_room() {
-        let (tx, mut rx) = mpsc::channel(crate::link::state::DRAIN_REPORTS + 1);
+    async fn untaken_drains_are_counted_between_transfers() {
+        let (inner, _session, _output, _) = make_receiver_inner_with_channels(4096);
+        let (tx, mut rx) = mpsc::channel(5);
         let flow = make_flow_state(0);
-        let unsettled = Arc::new(crate::link::unsettled_store::Store::new(None, None).unwrap());
         let mut relay = crate::link::LinkRelay::new_receiver(
             tx.clone(),
             flow.clone(),
-            unsettled,
+            inner.link.unsettled.clone(),
             ReceiverSettleMode::First,
         )
-        .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
-        let answer = || LinkFlow {
-            link_credit: Some(0),
-            drain: true,
-            ..Default::default()
-        };
-        for _ in 0..crate::link::state::DRAIN_REPORTS + 1 {
-            flow.lock.write().drain = true;
-            relay.on_incoming_flow(answer()).await.unwrap();
+        .with_output_handle(inner.link.output_handle.clone().unwrap());
+        for id in 0..3u32 {
+            if id > 0 {
+                flow.lock.write().grant(1);
+                relay
+                    .on_incoming_transfer(
+                        make_incoming_transfer(id, Some(vec![id as u8]), false, true),
+                        encoded_message_payload("message"),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..20 {
+                flow.lock.write().drain = true;
+                relay
+                    .on_incoming_flow(LinkFlow {
+                        link_credit: Some(0),
+                        drain: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
         }
-        assert_eq!(tx.capacity(), 1);
-        assert!(matches!(rx.try_recv(), Ok(LinkFrame::Drained(_))));
-        flow.lock.write().drain = true;
-        relay.on_incoming_flow(answer()).await.unwrap();
-        assert_eq!(tx.capacity(), 1);
+        assert_eq!(tx.capacity(), 0);
+        for id in 0..3 {
+            if id > 0 {
+                assert!(matches!(rx.try_recv(), Ok(LinkFrame::Transfer { .. })));
+            }
+            let Ok(LinkFrame::Drained(report)) = rx.try_recv() else {
+                panic!("a report after transfer {id}")
+            };
+            assert_eq!(report.take(), 20);
+        }
+        // Once taken, and once dropped with its queue, a report is a new one.
+        assert_eq!(flow.report_drain().unwrap().take(), 1);
+        drop(flow.report_drain().unwrap());
+        assert_eq!(flow.report_drain().unwrap().take(), 1);
+        assert!(rx.try_recv().is_err());
     }
 
     /// A resumed delivery present in the local unsettled map is delivered.

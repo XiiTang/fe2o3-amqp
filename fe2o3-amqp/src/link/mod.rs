@@ -949,10 +949,11 @@ impl LinkRelay<OutputAttachment> {
                 let (ret, drained) =
                     flow_state.on_incoming_flow(flow, output_handle.handle.clone());
                 if drained {
-                    // The queue keeps the report behind the Transfers that came
-                    // first, in room of its own, so the session never waits here.
-                    if let Ok(slot) = flow_state.drain_reports.clone().try_acquire_owned() {
-                        let _ = tx.try_send(LinkFrame::Drained(slot));
+                    // The report stays behind the Transfers that came first.
+                    // There is at most one after each, and the queue has room
+                    // for that, so only a dropped receiver refuses it.
+                    if let Some(report) = flow_state.report_drain() {
+                        let _ = tx.try_send(LinkFrame::Drained(report));
                     }
                 }
                 Ok(ret.map(|flow| (flow, output_handle.id)))
@@ -1069,6 +1070,7 @@ impl LinkRelay<OutputAttachment> {
                 }
                 if *discarding || (first && !transfer.resume && flow_state.consume(1).is_err()) {
                     let start = !*discarding;
+                    flow_state.follow_with_transfer();
                     *discarding = transfer.more && !transfer.aborted;
                     unsettled
                         .until_terminated(tx.send(LinkFrame::TransferLimitExceeded {
@@ -1131,6 +1133,7 @@ impl LinkRelay<OutputAttachment> {
                 *more = transfer.more && !transfer.aborted;
                 *current_delivery_id = if *more { delivery_id } else { None };
                 *current_tag = if *more { tag } else { None };
+                flow_state.follow_with_transfer();
                 unsettled
                     .until_terminated(tx.send(LinkFrame::Transfer {
                         input_handle: InputHandle::from(transfer.handle.clone()),

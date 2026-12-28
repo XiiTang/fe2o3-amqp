@@ -270,9 +270,11 @@ pub(crate) async fn link_incoming_capacity(
         .await
         .map_err(|_| stopped())?;
     let window = rx.await.map_err(|_| stopped())?;
-    // Attach, Detach and the drain reports arrive outside the window.
+    // Attach and Detach arrive outside the window. So does a drain report,
+    // of which the queue holds one before the Transfers and one after each.
     (window as usize)
-        .checked_add(2 + crate::link::state::DRAIN_REPORTS)
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(3))
         .map(|n| n.max(minimum))
         .filter(|n| *n <= tokio::sync::Semaphore::MAX_PERMITS)
         .ok_or(AllocLinkError::NativeBufferTooLarge)

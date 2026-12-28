@@ -1,10 +1,15 @@
 //! Link state and link flow state
 
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    marker::PhantomData,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+};
 
 use fe2o3_amqp_types::definitions::{Fields, SequenceNo};
-use parking_lot::RwLock;
-use tokio::sync::Semaphore;
+use parking_lot::{Mutex, RwLock};
 
 use crate::{
     endpoint::{LinkFlow, OutputHandle},
@@ -108,19 +113,33 @@ impl LinkFlowStateInner {
 #[derive(Debug)]
 pub(crate) struct LinkFlowState<R> {
     pub(crate) lock: RwLock<LinkFlowStateInner>,
-    /// Receiver only. Slots for drain reports the receiver has not taken.
-    pub(crate) drain_reports: Arc<Semaphore>,
+    /// Receiver only. The untaken drain report at the end of the link's queue.
+    drain_report: Mutex<Option<Arc<AtomicU32>>>,
     role: PhantomData<R>,
 }
 
-/// The most drain reports a receiver's queue holds beside its Transfers.
-pub(crate) const DRAIN_REPORTS: usize = 8;
+/// How many drains the peer finished at this place in the link's queue.
+#[derive(Debug)]
+pub(crate) struct DrainReport(Arc<AtomicU32>);
+
+impl DrainReport {
+    pub(crate) fn take(self) -> u32 {
+        self.0.swap(0, Ordering::AcqRel)
+    }
+}
+
+impl Drop for DrainReport {
+    fn drop(&mut self) {
+        // A report dropped with its queue takes no later drain with it.
+        self.0.store(0, Ordering::Release);
+    }
+}
 
 impl<R> LinkFlowState<R> {
     pub(crate) fn new(inner: LinkFlowStateInner) -> Self {
         Self {
             lock: RwLock::new(inner),
-            drain_reports: Arc::new(Semaphore::new(DRAIN_REPORTS)),
+            drain_report: Mutex::new(None),
             role: PhantomData,
         }
     }
@@ -297,6 +316,30 @@ impl LinkFlowState<role::ReceiverMarker> {
             state.initial_delivery_count = count;
             state.delivery_count = count;
         }
+    }
+
+    /// The report to queue for a finished drain, or none when it joined the one
+    /// that still ends the queue.
+    pub(crate) fn report_drain(&self) -> Option<DrainReport> {
+        let mut last = self.drain_report.lock();
+        let joined = last.as_ref().is_some_and(|count| {
+            count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count != 0).then(|| count.saturating_add(1))
+                })
+                .is_ok()
+        });
+        if joined {
+            return None;
+        }
+        let count = Arc::new(AtomicU32::new(1));
+        *last = Some(count.clone());
+        Some(DrainReport(count))
+    }
+
+    /// A Transfer enters the queue, so a later drain needs a report behind it.
+    pub(crate) fn follow_with_transfer(&self) {
+        self.drain_report.lock().take();
     }
 
     /// Consume one link credit if available. Returns an error if there is

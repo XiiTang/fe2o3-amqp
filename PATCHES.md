@@ -1975,13 +1975,15 @@ report takes its place in the link's queue behind them. The answer clears the
 local `drain` flag: one request has one report, and a later drain sends a new
 Flow. A receiver may change the flag on its own.
 
-The queue holds eight reports beside the receive window and the two places for
-Attach and Detach, so the session never waits for the receiver. A receiver that
-leaves eight untaken misses further ones. A Flow does not say which request it
+Every finished drain is reported. Drains with no Transfer between them share
+one untaken report, which counts them. The queue therefore holds at most one
+report before its Transfers and one after each, and gets that room beside the
+receive window, Attach and Detach. The session never waits for the receiver,
+nothing is dropped and the receive window is the only bound. A Flow does not say which request it
 answers: when credit is raised, lowered and drained again before the answer to
 an earlier drain arrives, that answer can finish the later drain.
 
 `a_finished_drain_follows_its_deliveries_once` and
-`untaken_drain_reports_leave_the_queue_its_room` cover the order, the second
-request, the stopped session and the bound. Not reported upstream. Reassess
+`untaken_drains_are_counted_between_transfers` cover the order, the second
+request, the stopped session, the count and the room. Not reported upstream. Reassess
 with upstream flow handling on upgrade.

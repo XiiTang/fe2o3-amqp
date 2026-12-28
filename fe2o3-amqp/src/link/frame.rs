@@ -35,9 +35,8 @@ pub(crate) enum LinkFrame {
     },
     Disposition(Disposition, AttachmentId),
     Detach(Detach, AttachmentId),
-    /// Incoming to a receiver only: the peer finished the requested drain.
-    /// Holds its report slot until the receiver takes it.
-    Drained(tokio::sync::OwnedSemaphorePermit),
+    /// Incoming to a receiver only: the peer finished a requested drain.
+    Drained(super::state::DrainReport),
 
     #[cfg(feature = "transaction")]
     /// Indicating to the receiver that Txn controller side is requesting for

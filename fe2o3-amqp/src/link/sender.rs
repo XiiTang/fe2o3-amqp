@@ -2212,6 +2212,83 @@ mod tests {
         }
     }
 
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Wait,
+        Ready,
+        State(DeliveryState),
+    }
+
+    /// The receiver sets the credit, as the session engine applies its Flow.
+    async fn grant(
+        credit: &mut crate::util::Producer<
+            Arc<crate::link::state::LinkFlowState<crate::link::role::SenderMarker>>,
+        >,
+        link_credit: u32,
+    ) {
+        use crate::util::Produce;
+        let flow = endpoint::LinkFlow {
+            delivery_count: Some(0),
+            link_credit: Some(link_credit),
+            ..Default::default()
+        };
+        credit.produce((flow, endpoint::OutputHandle(0))).await;
+    }
+
+    /// A send that saw credit can lose it before it checks. The check it waits
+    /// at reports that, and the grant comes only after the report. A detach
+    /// that is already there ends the send without one.
+    #[tokio::test]
+    async fn credit_lost_before_the_wait_is_reported() {
+        for detached in [false, true] {
+            let mut inner = credited_sender(4096);
+            let mut credit = inner.link.flow_state.producer();
+            let mut taking = inner.link.flow_state.producer();
+            let (writer, mut frames) = mpsc::channel::<LinkFrame>(1);
+            let writer = crate::session::transfer_queue::Sender::from(writer);
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let output = seen.clone();
+            let observer = SendObserver::new(move |progress| {
+                output.lock().push(match progress {
+                    SendProgress::CreditWait => Seen::Wait,
+                    SendProgress::CreditReady => Seen::Ready,
+                    SendProgress::Unsettled(state) => Seen::State(state.clone()),
+                })
+            });
+            // Polled first at the wait, when the send has already begun.
+            let peer = async move {
+                grant(&mut taking, 0).await;
+                match detached {
+                    true => None,
+                    false => std::future::pending().await,
+                }
+            };
+            let sending = observer.scope(inner.link.send_payload(
+                &writer,
+                peer,
+                Payload::from_static(b"m"),
+                0,
+                Some(false),
+                None,
+                false,
+            ));
+            tokio::pin!(sending);
+            let first = futures_util::poll!(&mut sending);
+            if detached {
+                assert!(matches!(first, std::task::Poll::Ready(Err(_))));
+                assert!(seen.lock().is_empty());
+                continue;
+            }
+            assert!(first.is_pending());
+            assert!(frames.try_recv().is_err());
+            assert_eq!(*seen.lock(), [Seen::Wait]);
+            grant(&mut credit, 1).await;
+            sending.await.unwrap();
+            frames.try_recv().unwrap();
+            assert_eq!(*seen.lock(), [Seen::Wait, Seen::Ready]);
+        }
+    }
+
     #[tokio::test]
     async fn a_send_reports_its_credit_wait_and_each_unsettled_state() {
         use fe2o3_amqp_types::messaging::{Accepted, Received};
@@ -2226,20 +2303,18 @@ mod tests {
         let writer = crate::session::transfer_queue::Sender::from(writer);
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let output = seen.clone();
-        let flow = inner.link.flow_state.state().clone();
+        let mut credit = inner.link.flow_state.producer();
         let observer = SendObserver::new(move |progress| match progress {
-            SendProgress::CreditWait => {
-                output.lock().push(None);
-                flow.lock.write().link_credit = 1;
-            }
+            SendProgress::CreditWait => output.lock().push(Seen::Wait),
+            SendProgress::CreditReady => output.lock().push(Seen::Ready),
             SendProgress::Unsettled(state) => {
                 // The store is unlocked and still holds the delivery.
                 assert_eq!(store.usage().0, 1);
-                output.lock().push(Some(state.clone()));
+                output.lock().push(Seen::State(state.clone()));
             }
         });
-        let settlement = observer
-            .scope(inner.link.send_payload(
+        let settlement = {
+            let sending = observer.scope(inner.link.send_payload(
                 &writer,
                 std::future::pending(),
                 Payload::from_static(b"m"),
@@ -2247,9 +2322,13 @@ mod tests {
                 Some(false),
                 None,
                 false,
-            ))
-            .await
-            .unwrap();
+            ));
+            tokio::pin!(sending);
+            assert!(futures_util::poll!(&mut sending).is_pending());
+            assert_eq!(*seen.lock(), [Seen::Wait]);
+            grant(&mut credit, 1).await;
+            sending.await.unwrap()
+        };
         let Settlement::Unsettled {
             delivery_tag,
             outcome,
@@ -2282,7 +2361,15 @@ mod tests {
             outcome.await.unwrap(),
             Ok(Some(DeliveryState::Accepted(_)))
         ));
-        assert_eq!(*seen.lock(), [None, Some(received(1)), Some(received(2))]);
+        assert_eq!(
+            *seen.lock(),
+            [
+                Seen::Wait,
+                Seen::Ready,
+                Seen::State(received(1)),
+                Seen::State(received(2))
+            ]
+        );
     }
 
     #[tokio::test]

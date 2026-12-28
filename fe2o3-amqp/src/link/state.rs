@@ -396,15 +396,29 @@ impl ProducerState for Arc<LinkFlowState<role::SenderMarker>> {
 struct InsufficientCredit {}
 
 impl SenderFlowState {
-    /// Waits until the link has `count` credit, taking none.
-    pub(crate) async fn credit_ready(&self, count: u32) {
+    /// Waits until the link has `count` credit, taking none. `observer` hears
+    /// of a wait from the check that found too little credit, and of its end.
+    pub(crate) async fn credit_ready(&self, count: u32, observer: Option<&super::SendObserver>) {
+        let mut waiting = false;
+        let report = |progress| {
+            if let Some(observer) = observer {
+                observer.report(progress);
+            }
+        };
         loop {
             let notified = self.notifier.notified();
             tokio::pin!(notified);
             // Registered before the check, so a flow between the two wakes it.
             notified.as_mut().enable();
-            if self.state().lock.read().link_credit >= count {
+            let ready = self.state().lock.read().link_credit >= count;
+            if ready {
+                if waiting {
+                    report(super::SendProgress::CreditReady);
+                }
                 return;
+            }
+            if !std::mem::replace(&mut waiting, true) {
+                report(super::SendProgress::CreditWait);
             }
             notified.await;
         }
@@ -557,7 +571,7 @@ mod tests {
     /// Waits for one credit and takes it.
     async fn consume(consumer: &SenderFlowState) -> [u8; 4] {
         loop {
-            consumer.credit_ready(1).await;
+            consumer.credit_ready(1, None).await;
             if let Some(tag) = consumer.try_consume(1) {
                 return tag;
             }

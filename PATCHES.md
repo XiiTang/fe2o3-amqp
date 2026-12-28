@@ -2005,12 +2005,15 @@ Reassess with upstream flow handling on upgrade.
 Upstream answers a send once, with its settlement. The wait for credit and a
 state the peer sent without settling stay inside. A transactional state is the
 common case: the peer accepts the message for the transaction and can settle it
-later. `SendObserver::scope` follows one send and gets `CreditWait` once, before
-the first wait, and each `Unsettled` state in the order it arrives. The state
-that settles the delivery is its answer and is not reported. The observer runs
+later. `SendObserver::scope` follows one send. It gets `CreditWait` when a check
+finds no credit and the send begins to wait, after the wake is registered and
+after a detach that already arrived has won. `CreditReady` ends that wait. It
+gets each `Unsettled` state in the order it arrives. The state that settles the delivery is its answer and is not reported. The observer runs
 outside the unsettled store's lock, on the sending task or the session engine,
 so it must not block or call back into either.
 
 `a_send_reports_its_credit_wait_and_each_unsettled_state` covers the order, the
-lock and the settlement. Not reported upstream. Reassess on upgrade with
-upstream's delivery futures.
+lock and the settlement. `credit_lost_before_the_wait_is_reported` takes the
+credit after the send began, withholds the next grant until the report, and
+covers a detach that is already there. Not reported upstream. Reassess on
+upgrade with upstream's delivery futures.

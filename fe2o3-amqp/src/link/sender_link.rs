@@ -300,13 +300,8 @@ where
             }
         }
         let mut payload = Some(first_payload);
-        let mut observer = super::SendObserver::current();
+        let observer = super::SendObserver::current();
         let delivery_tag = loop {
-            if self.flow_state.state().link_credit() == 0 {
-                if let Some(observer) = observer.take() {
-                    observer.report(super::SendProgress::CreditWait);
-                }
-            }
             // Only pending credit/queue waits are cap-interruptible. Once the
             // final handoff succeeds, send_new_payload must return its outcome
             // receiver: the relay may already have confirmed its settlement.
@@ -317,7 +312,7 @@ where
                         biased;
                         error = unsettled.observed_peer_detach() => Err(error),
                         room = async {
-                        self.credit_or_detached(&mut detached).await?;
+                        self.credit_or_detached(&mut detached, observer.as_ref()).await?;
                         tokio::select! {
                             biased;
                             frame = detached.as_mut() => { // cancel safe
@@ -643,6 +638,7 @@ where
     async fn credit_or_detached<Fut>(
         &mut self,
         detached: &mut std::pin::Pin<&mut Fut>,
+        observer: Option<&super::SendObserver>,
     ) -> Result<(), LinkStateError>
     where
         Fut: Future<Output = Option<LinkFrame>> + Send,
@@ -655,7 +651,7 @@ where
         tokio::select! {
             biased;
             frame = detached.as_mut() => Err(self.interrupted(Stopped::Detached(frame))), // cancel safe
-            () = self.flow_state.credit_ready(1) => {
+            () = self.flow_state.credit_ready(1, observer) => {
                 // link-credit is defined as
                 // "The current maximum number of messages that can be handled
                 // at the receiver endpoint of the link"

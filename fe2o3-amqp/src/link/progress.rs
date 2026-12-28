@@ -6,8 +6,13 @@ use fe2o3_amqp_types::messaging::DeliveryState;
 /// A fact about a send that has not settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendProgress<'a> {
-    /// The link has no credit for the message. Reported once for each send.
+    /// The link has no credit for the message, and the send begins to wait.
+    /// The wake for a grant is registered before this report.
     CreditWait,
+    /// That wait ended with credit, which another drain can still take. A
+    /// message that then finds none waits again and reports again. A send that
+    /// ends while it waits reports nothing here.
+    CreditReady,
     /// The peer sent this state and left the delivery unsettled. A state that
     /// settles the delivery is its answer and is not reported here.
     Unsettled(&'a DeliveryState),

@@ -302,7 +302,7 @@ where
         let mut payload = Some(first_payload);
         let mut observer = super::SendObserver::current();
         let delivery_tag = loop {
-            if self.flow_state.link_credit() == 0 {
+            if self.flow_state.state().link_credit() == 0 {
                 if let Some(observer) = observer.take() {
                     observer.report(super::SendProgress::CreditWait);
                 }

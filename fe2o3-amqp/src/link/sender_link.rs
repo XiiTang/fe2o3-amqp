@@ -300,7 +300,13 @@ where
             }
         }
         let mut payload = Some(first_payload);
+        let mut observer = super::SendObserver::current();
         let delivery_tag = loop {
+            if self.flow_state.link_credit() == 0 {
+                if let Some(observer) = observer.take() {
+                    observer.report(super::SendProgress::CreditWait);
+                }
+            }
             // Only pending credit/queue waits are cap-interruptible. Once the
             // final handoff succeeds, send_new_payload must return its outcome
             // receiver: the relay may already have confirmed its settlement.

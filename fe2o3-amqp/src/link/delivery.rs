@@ -320,6 +320,7 @@ pub(crate) struct UnsettledMessage {
     pub(crate) state: Option<DeliveryState>,
     pub(crate) message_format: u32,
     sender: crate::completion::Sender<Result<Option<DeliveryState>, LinkStateError>>,
+    pub(crate) observer: Option<super::SendObserver>,
     #[cfg(feature = "transaction")]
     tracking: Option<crate::transaction::ControlTracker>,
 }
@@ -336,6 +337,7 @@ impl UnsettledMessage {
             state,
             message_format,
             sender: sender.into(),
+            observer: super::SendObserver::current(),
             #[cfg(feature = "transaction")]
             tracking: None,
         }
@@ -354,6 +356,7 @@ impl UnsettledMessage {
             state,
             message_format,
             sender: sender.into(),
+            observer: super::SendObserver::current(),
             tracking: Some(tracking),
         }
     }

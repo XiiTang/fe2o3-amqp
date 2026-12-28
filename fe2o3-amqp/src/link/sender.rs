@@ -1520,7 +1520,7 @@ mod tests {
 
     use super::*;
     use crate::endpoint::{InputHandle, SenderLink as _};
-    use crate::link::delivery::UnsettledMessage;
+    use crate::link::{delivery::UnsettledMessage, SendObserver, SendProgress};
     use crate::{
         link::state::{LinkFlowState, LinkFlowStateInner, LinkState},
         util::Consumer,
@@ -2210,6 +2210,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_send_reports_its_credit_wait_and_each_unsettled_state() {
+        use fe2o3_amqp_types::messaging::{Accepted, Received};
+        let mut inner = credited_sender(4096);
+        inner.link.flow_state.state().lock.write().link_credit = 0;
+        let store = inner.link.unsettled.clone();
+        let (incoming, _inbox) = mpsc::channel(1);
+        let mut relay =
+            LinkRelay::new_sender(incoming, inner.link.flow_state.producer(), store.clone())
+                .with_output_handle(crate::endpoint::OutputAttachment::for_tests(0));
+        let (writer, mut frames) = mpsc::channel::<LinkFrame>(1);
+        let writer = crate::session::transfer_queue::Sender::from(writer);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let output = seen.clone();
+        let flow = inner.link.flow_state.state().clone();
+        let observer = SendObserver::new(move |progress| match progress {
+            SendProgress::CreditWait => {
+                output.lock().push(None);
+                flow.lock.write().link_credit = 1;
+            }
+            SendProgress::Unsettled(state) => {
+                // The store is unlocked and still holds the delivery.
+                assert_eq!(store.usage().0, 1);
+                output.lock().push(Some(state.clone()));
+            }
+        });
+        let settlement = observer
+            .scope(inner.link.send_payload(
+                &writer,
+                std::future::pending(),
+                Payload::from_static(b"m"),
+                0,
+                Some(false),
+                None,
+                false,
+            ))
+            .await
+            .unwrap();
+        let Settlement::Unsettled {
+            delivery_tag,
+            outcome,
+        } = settlement
+        else {
+            panic!("unsettled send")
+        };
+        frames.try_recv().unwrap();
+        let received = |section_offset| {
+            DeliveryState::Received(Received {
+                section_number: 0,
+                section_offset,
+            })
+        };
+        for (settled, state) in [
+            (false, received(1)),
+            (false, received(2)),
+            (true, Accepted {}.into()),
+        ] {
+            relay
+                .on_incoming_disposition(
+                    definitions::Role::Receiver,
+                    settled,
+                    Some(state),
+                    delivery_tag.clone(),
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            outcome.await.unwrap(),
+            Ok(Some(DeliveryState::Accepted(_)))
+        ));
+        assert_eq!(*seen.lock(), [None, Some(received(1)), Some(received(2))]);
     }
 
     #[tokio::test]

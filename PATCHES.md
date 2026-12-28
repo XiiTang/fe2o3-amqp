@@ -1999,3 +1999,18 @@ answer can finish the later drain.
 `untaken_drains_are_counted_between_transfers` cover the order, the second
 request, the stopped session, the count and the room. Not reported upstream.
 Reassess with upstream flow handling on upgrade.
+
+## A send reports what it learns before it settles (Boundless AMQP 1.0 sends)
+
+Upstream answers a send once, with its settlement. The wait for credit and a
+state the peer sent without settling stay inside. A transactional state is the
+common case: the peer accepts the message for the transaction and can settle it
+later. `SendObserver::scope` follows one send and gets `CreditWait` once, before
+the first wait, and each `Unsettled` state in the order it arrives. The state
+that settles the delivery is its answer and is not reported. The observer runs
+outside the unsettled store's lock, on the sending task or the session engine,
+so it must not block or call back into either.
+
+`a_send_reports_its_credit_wait_and_each_unsettled_state` covers the order, the
+lock and the settlement. Not reported upstream. Reassess on upgrade with
+upstream's delivery futures.

@@ -482,11 +482,14 @@ impl Store<UnsettledMessage> {
     pub fn withdraw(&self, tag: &DeliveryTag) -> Option<UnsettledMessage> {
         self.remove(tag)
     }
+    /// Records the state of a delivery the peer left unsettled, then reports it
+    /// to the delivery's own observer.
     pub fn set_state(
         &self,
         tag: &DeliveryTag,
         state: Option<DeliveryState>,
     ) -> Result<(), UnsettledCapacityExceeded> {
+        let mut reported = None;
         let mut write = self.write();
         write.ensure_open()?;
         let old = write.entries().map.as_ref().and_then(|map| map.get(tag));
@@ -503,15 +506,16 @@ impl Store<UnsettledMessage> {
                 .and_then(|bytes| bytes.checked_add(size?));
             let count = write.entries().map.as_ref().unwrap().len();
             let bytes = write.check(count, bytes)?;
-            write
-                .entries()
-                .map
-                .as_mut()
-                .unwrap()
-                .get_mut(tag)
-                .unwrap()
-                .state = state;
+            let message = write.entries().map.as_mut().unwrap().get_mut(tag).unwrap();
+            if let Some(observer) = &message.observer {
+                reported = state.clone().map(|state| (observer.clone(), state));
+            }
+            message.state = state;
             write.entries().bytes = bytes;
+        }
+        drop(write);
+        if let Some((observer, state)) = reported {
+            observer.report(super::SendProgress::Unsettled(&state));
         }
         Ok(())
     }

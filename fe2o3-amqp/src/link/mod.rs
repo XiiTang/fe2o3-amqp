@@ -14,6 +14,7 @@ use fe2o3_amqp_types::{
 
 pub use error::*;
 
+pub use progress::{SendObserver, SendProgress};
 pub use receiver::{
     CreditMode, Receiver, ReceiverCollectionStep, ReceiverDetachError, ReceiverDetachStep,
     ReceiverDisposer, ReceiverReadStep, ReceiverTransferEffect, ReceiverTransferObserver,
@@ -52,6 +53,7 @@ pub mod delivery;
 mod error;
 mod incoming_recovery;
 mod incomplete_transfer;
+mod progress;
 pub mod receive_budget;
 pub mod receiver;
 mod receiver_delivery;

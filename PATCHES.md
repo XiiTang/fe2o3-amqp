@@ -2039,3 +2039,32 @@ of 0, 1, 8 and 256 with a slow link, a fast link and refused Transfers.
 `a_link_flow_announces_the_window_too` covers the link's Flow. Not reported
 upstream: its window is not room. Reassess with upstream session flow control
 on upgrade.
+
+## A receiver's credit can follow what it still holds (Boundless AMQP 1.0 receivers)
+
+`CreditMode::Auto` refills credit after half of it was settled. Settlement does
+not say how many messages wait unread, and a delivery that is aborted or
+cannot be decoded is never settled, so its credit never comes back. The mode is
+unchanged, and Boundless keeps its receivers in `CreditMode::Manual`.
+
+Each new delivery's first Transfer now takes a `CreditTicket` under the lock
+that spends its credit. A continuation, a resumed delivery and a Transfer beyond
+the credit take none. The ticket goes with the frame, a partial delivery and the
+`Delivery`, which can hand it to its owner through `take_credit`. Dropping it
+returns it, so an abort, a decode failure or a dropped queue needs no other
+step. `Receiver::credit_due` waits until the remaining credit and the held
+tickets come to half a window or less, then for queue room, and borrows nothing.
+`Receiver::refill_credit` judges the need again under the flow lock and sends
+the Flow at once through the caller's submission check, so credit in flight and
+deliveries held never exceed the window. Dropping the wait returns its room. No
+cancellation or close path of upstream changes.
+
+Boundless's receive actor (`src/protocols/amqp10/receiver.rs`) uses these for
+its credit window, and returns a message's ticket when the Program's next read
+begins. `credit_and_held_deliveries_never_exceed_the_window` covers windows from
+1 to 8 across the delivery-count's wrap,
+`every_delivery_returns_one_credit_when_it_is_let_go` split, aborted,
+undecodable, refused and dropped deliveries, and
+`a_refill_is_judged_again_when_its_room_arrives` a blocked queue, a changed
+need, a drain, another attachment and a stopped session. Not reported upstream.
+Reassess on upgrade with upstream's credit modes.

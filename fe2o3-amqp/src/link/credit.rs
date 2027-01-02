@@ -57,13 +57,14 @@ impl CreditRoom {
         flow_state: &ReceiverFlowState,
         attachment: Option<&OutputAttachment>,
         window: u32,
+        allowed: impl FnOnce() -> bool,
     ) -> bool {
         if attachment != Some(&self.attachment) {
             return false;
         }
         let mut state = flow_state.lock.write();
         let live = flow_state.tickets.live.load(Ordering::Acquire);
-        if state.drain || !low(state.link_credit, live, window) {
+        if state.drain || !low(state.link_credit, live, window) || !allowed() {
             return false;
         }
         state.grant(window - live);
@@ -243,7 +244,9 @@ mod tests {
 
     fn refill(receiver: &mut Receiver, window: u32) -> bool {
         match receiver.credit_due(window).now_or_never() {
-            Some(room) => receiver.refill_credit(room.unwrap(), window).unwrap(),
+            Some(room) => receiver
+                .refill_credit(room.unwrap(), window, || true)
+                .unwrap(),
             None => false,
         }
     }
@@ -353,7 +356,7 @@ mod tests {
         let room = due.await.unwrap();
         // The credit came from elsewhere meanwhile.
         receiver.inner.link.flow_state.lock.write().grant(3);
-        assert!(!receiver.refill_credit(room, 4).unwrap());
+        assert!(!receiver.refill_credit(room, 4, || true).unwrap());
         assert!(peer.sent.try_recv().is_err());
 
         // The peer gives credit back by advancing its count.
@@ -368,7 +371,7 @@ mod tests {
         let room = due.await.unwrap();
         // A drain under way is not cut short.
         receiver.inner.link.flow_state.lock.write().drain = true;
-        assert!(!receiver.refill_credit(room, 4).unwrap());
+        assert!(!receiver.refill_credit(room, 4, || true).unwrap());
         receiver.inner.link.flow_state.lock.write().drain = false;
 
         // Another attachment does not get this one's credit.
@@ -378,12 +381,18 @@ mod tests {
             .link
             .output_handle
             .replace(OutputAttachment::for_tests(0));
-        assert!(!receiver.refill_credit(room, 4).unwrap());
+        assert!(!receiver.refill_credit(room, 4, || true).unwrap());
         receiver.inner.link.output_handle = original;
         assert!(peer.sent.try_recv().is_err());
 
+        // Its owner may refuse, which it is asked once the held deliveries
+        // are counted.
         let room = receiver.credit_due(4).await.unwrap();
-        assert!(receiver.refill_credit(room, 4).unwrap());
+        assert!(!receiver.refill_credit(room, 4, || false).unwrap());
+        assert!(peer.sent.try_recv().is_err());
+
+        let room = receiver.credit_due(4).await.unwrap();
+        assert!(receiver.refill_credit(room, 4, || true).unwrap());
         let flow = peer.flow();
         assert_eq!((flow.delivery_count, flow.link_credit), (Some(3), Some(4)));
 

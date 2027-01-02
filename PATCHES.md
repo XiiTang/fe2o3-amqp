@@ -2034,10 +2034,16 @@ a Flow when at least half of the window is free beyond that, or when the peer
 sees none and any is free. A window of zero sends none, and a window of one
 sends one Flow for each Transfer.
 
+A link's Flow announces the window as well, and the connection used to drop it
+unwritten once the peer had detached that link. The session then counted on a
+window the peer never saw, and the other links could stall for good. The
+connection now writes such a Flow without its link fields.
+
 `one_links_held_transfers_leave_the_rest_of_the_window_usable` covers windows
 of 0, 1, 8 and 256 with a slow link, a fast link and refused Transfers.
-`a_link_flow_announces_the_window_too` covers the link's Flow. Not reported
-upstream: its window is not room. Reassess with upstream session flow control
+`a_link_flow_announces_the_window_too` covers the link's Flow, and
+`a_detached_links_flow_still_opens_the_window_for_its_siblings` one that its
+link's Detach overtakes. Not reported upstream: its window is not room. Reassess with upstream session flow control
 on upgrade.
 
 ## A receiver's credit can follow what it still holds (Boundless AMQP 1.0 receivers)
@@ -2056,7 +2062,10 @@ step. `Receiver::credit_due` waits until the remaining credit and the held
 tickets come to half a window or less, then for queue room, and borrows nothing.
 `Receiver::refill_credit` judges the need again under the flow lock and sends
 the Flow at once through the caller's submission check, so credit in flight and
-deliveries held never exceed the window. Dropping the wait returns its room. No
+deliveries held never exceed the window. It asks its owner for a last yes after
+it counted the tickets, so an owner that is letting its deliveries go grants
+nothing for them. Dropping the wait returns its room, which the owner must do
+before it waits for the session's queue in any other way. No
 cancellation or close path of upstream changes.
 
 Boundless's receive actor (`src/protocols/amqp10/receiver.rs`) uses these for

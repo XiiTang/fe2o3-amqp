@@ -521,19 +521,36 @@ where
             .session_route
             .as_ref()
             .is_some_and(|route| route.upgrade().is_none())
-            || frame
-                .detached
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
         {
             return Ok(Running::Continue);
         }
         let SessionFrame {
+            detached,
             channel,
-            body,
+            mut body,
             queue_slot: _queue_slot,
             ..
         } = frame;
+        if detached.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            // The session counts on the window this Flow announces, which is
+            // for its other links too.
+            let SessionFrameBody::Flow(flow) = &mut body else {
+                return Ok(Running::Continue);
+            };
+            *flow = Flow {
+                next_incoming_id: flow.next_incoming_id,
+                incoming_window: flow.incoming_window,
+                next_outgoing_id: flow.next_outgoing_id,
+                outgoing_window: flow.outgoing_window,
+                handle: None,
+                delivery_count: None,
+                link_credit: None,
+                available: None,
+                drain: false,
+                echo: false,
+                properties: None,
+            };
+        }
         let channel = OutgoingChannel(channel);
         let frame = match body {
             SessionFrameBody::TransferRefused => unreachable!("incoming-only refused Transfer"),
@@ -1333,6 +1350,66 @@ mod incoming_tests {
         .unwrap();
     }
 
+    /// A link's Flow announces the session's window. The link's peer detaches
+    /// it before the Flow is written, and the other links keep that window.
+    #[tokio::test]
+    async fn a_detached_links_flow_still_opens_the_window_for_its_siblings() {
+        use crate::{
+            link::LinkFrame,
+            session::{engine::detached_attachment_tests::harness, receive_window::ReceiveWindow},
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut h = harness();
+            let (io, peer_io) = tokio::io::duplex(4096);
+            let mut peer = Transport::<_, Frame>::bind(peer_io, 4096, None);
+            let (_control, control) = mpsc::channel(1);
+            let mut engine = ConnectionEngine {
+                transport: Transport::bind(io, 4096, None),
+                connection: Connection::new(ConnectionState::Opened, test_open()),
+                control,
+                outgoing_session_frames: std::mem::replace(&mut h.written, mpsc::channel(1).1),
+                heartbeat: HeartBeat::never(),
+                write_pending: false,
+                retired_allocations: Default::default(),
+            };
+            // The sibling used the only slot, and its Transfer was consumed.
+            h.engine.session.incoming_window = 1;
+            h.engine.session.receive_window = ReceiveWindow::new(1);
+            h.engine.session.announced_window = 0;
+            let leaving = h.attach("leaving");
+            let flow = crate::endpoint::LinkFlow {
+                handle: leaving.handle.into(),
+                delivery_count: Some(0),
+                link_credit: Some(5),
+                echo: true,
+                ..Default::default()
+            };
+            h.handle(LinkFrame::Flow(flow, leaving.id)).await;
+            h.peer_detaches().await;
+            assert_eq!(h.engine.session.announced_window, 1);
+
+            let queued = engine.outgoing_session_frames.try_recv().unwrap();
+            engine.on_outgoing_session_frames(queued).await.unwrap();
+            assert!(engine.write_pending, "the peer learns of the window");
+            let (flush, wire) = tokio::join!(engine.transport.flush(), peer.next());
+            flush.unwrap();
+            let FrameBody::Flow(flow) = wire.unwrap().unwrap().body else {
+                panic!("a Flow");
+            };
+            assert_eq!(flow.incoming_window, 1);
+            assert_eq!(
+                flow.next_incoming_id,
+                Some(h.engine.session.next_incoming_id)
+            );
+            // Nothing is left of the link that is gone.
+            assert!(flow.handle.is_none() && flow.link_credit.is_none() && !flow.echo);
+            let reply = engine.outgoing_session_frames.try_recv().unwrap();
+            assert!(matches!(reply.body, SessionFrameBody::Detach(_)));
+        })
+        .await
+        .unwrap();
+    }
+
     /// The real Close control closes outbound admission before writing Close.
     /// Its receipt by the peer gates already-in-flight session input: it must
     /// still reach the original relay, without any frame following our Close.
@@ -1442,7 +1519,10 @@ mod incoming_tests {
             write_pending: false,
             retired_allocations: Default::default(),
         };
-        engine.on_control(ConnectionControl::Close(None)).await.unwrap();
+        engine
+            .on_control(ConnectionControl::Close(None))
+            .await
+            .unwrap();
         let (tx, _outcome) = EngineOutcome::channel();
         let mut task = tokio_test::task::spawn(engine.event_loop(tx));
         tokio_test::assert_pending!(task.poll());

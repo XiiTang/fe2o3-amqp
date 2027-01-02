@@ -899,7 +899,9 @@ impl Receiver {
     /// link is detached or its session stopped.
     ///
     /// The future borrows nothing, so it can wait beside `recv`. Dropping it
-    /// gives the room back.
+    /// gives the room back. Drop it before anything else waits to send on the
+    /// session: the queue can assign its next room to this wait, and nobody
+    /// behind it gets any until the wait is polled or dropped.
     pub fn credit_due(
         &self,
         window: u32,
@@ -915,16 +917,27 @@ impl Receiver {
     /// Grants the credit that, with the held tickets, comes to `window`, and
     /// sends it at once. Answers whether it did: the room is given back when
     /// the link is no longer the one it was for, when more than half of
-    /// `window` is taken by now, or during a drain.
+    /// `window` is taken by now, during a drain, or when `allowed` says no.
+    /// `allowed` is asked after the held tickets were counted and must not
+    /// block, so an owner that says no before it lets its deliveries go never
+    /// gets credit for them.
     pub fn refill_credit(
         &mut self,
         room: super::credit::CreditRoom,
         window: u32,
+        allowed: impl FnOnce() -> bool,
     ) -> Result<bool, FlowError> {
         let link = &self.inner.link;
         link.unsettled().check()?;
-        super::submit_work(|| room.refill(&link.flow_state, link.output_handle.as_ref(), window))
-            .ok_or(FlowError::IllegalState)
+        super::submit_work(|| {
+            room.refill(
+                &link.flow_state,
+                link.output_handle.as_ref(),
+                window,
+                allowed,
+            )
+        })
+        .ok_or(FlowError::IllegalState)
     }
 
     /// Drain the link.

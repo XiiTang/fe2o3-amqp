@@ -31,6 +31,8 @@ pub(crate) enum LinkFrame {
         performative: Transfer,
         payload: Payload,
         window_slot: Option<crate::session::receive_window::Slot>,
+        /// Incoming only: the link credit a new delivery's first transfer spent.
+        credit: Option<super::credit::CreditTicket>,
         queue_slot: Option<crate::session::transfer_queue::TransferSlots>,
     },
     Disposition(Disposition, AttachmentId),

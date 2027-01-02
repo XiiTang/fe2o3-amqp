@@ -506,6 +506,7 @@ where
                 .map(SessionOutgoingItem::SingleFrame),
             LinkFrame::Transfer {
                 window_slot: _,
+                credit: _,
                 queue_slot,
                 input_handle,
                 attachment,
@@ -1700,6 +1701,7 @@ pub(crate) mod detached_attachment_tests {
             performative,
             payload: Payload::from_static(b"data"),
             window_slot: None,
+            credit: None,
             queue_slot: Some(crate::session::transfer_queue::TransferSlots {
                 bytes: permit.clone().try_acquire_owned().unwrap(),
                 route: Some(

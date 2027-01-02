@@ -49,6 +49,7 @@ cfg_transaction! {
 mod frame;
 pub(crate) use frame::*;
 pub mod builder;
+pub mod credit;
 pub mod delivery;
 mod error;
 mod incoming_recovery;
@@ -1080,7 +1081,15 @@ impl LinkRelay<OutputAttachment> {
                         return Err(LinkRelayError::InvalidTransfer);
                     }
                 }
-                if *discarding || (first && !transfer.resume && flow_state.consume(1).is_err()) {
+                // Only a new delivery spends a credit.
+                let credit = if *discarding {
+                    None
+                } else if first && !transfer.resume {
+                    flow_state.consume().ok().map(Some)
+                } else {
+                    Some(None)
+                };
+                let Some(credit) = credit else {
                     let start = !*discarding;
                     flow_state.follow_with_transfer();
                     *discarding = transfer.more && !transfer.aborted;
@@ -1096,7 +1105,7 @@ impl LinkRelay<OutputAttachment> {
                         queue_drain_report(tx, flow_state);
                     }
                     return Ok(None);
-                }
+                };
                 // A mismatched continuation ID belongs to the existing
                 // receiver parser's malformed-delivery path. It cannot prove
                 // settlement of either route.
@@ -1156,6 +1165,7 @@ impl LinkRelay<OutputAttachment> {
                         performative: transfer,
                         payload,
                         window_slot,
+                        credit,
                         queue_slot: None,
                     }))
                     .await?

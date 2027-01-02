@@ -114,6 +114,8 @@ impl LinkFlowStateInner {
 pub(crate) struct LinkFlowState<R> {
     pub(crate) lock: RwLock<LinkFlowStateInner>,
     drain_reports: Mutex<DrainReports>,
+    /// Receiver only. The deliveries whose spent credit is still held.
+    pub(super) tickets: Arc<super::credit::Tickets>,
     role: PhantomData<R>,
 }
 
@@ -148,6 +150,7 @@ impl<R> LinkFlowState<R> {
         Self {
             lock: RwLock::new(inner),
             drain_reports: Mutex::default(),
+            tickets: Arc::default(),
             role: PhantomData,
         }
     }
@@ -261,6 +264,7 @@ impl LinkFlowState<role::ReceiverMarker> {
             if advance < (1 << 31) || at_limit {
                 let spent = advance.min(state.remaining());
                 state.spend(spent);
+                self.tickets.changed();
             }
         }
 
@@ -371,13 +375,14 @@ impl LinkFlowState<role::ReceiverMarker> {
 
     /// Consume one link credit if available. Returns an error if there is
     /// not enough link credit
-    pub fn consume(&self, count: u32) -> Result<(), ReceiverTransferError> {
+    pub fn consume(&self) -> Result<super::credit::CreditTicket, ReceiverTransferError> {
         let mut state = self.lock.write();
-        if state.remaining() < count {
+        if state.remaining() == 0 {
             Err(ReceiverTransferError::TransferLimitExceeded)
         } else {
-            state.spend(count);
-            Ok(())
+            state.spend(1);
+            // Under the lock, so nobody sees the credit gone and no ticket.
+            Ok(self.tickets.issue())
         }
     }
 }
@@ -492,12 +497,13 @@ mod tests {
             properties: None,
         });
         flow.lock.write().grant(1);
-        flow.consume(1).unwrap();
+        flow.consume().unwrap();
         assert_eq!(flow.link_credit(), 0);
         flow.lock.write().grant(0);
-        flow.consume(2).unwrap();
+        flow.consume().unwrap();
+        flow.consume().unwrap();
         assert_eq!(flow.lock.read().delivery_count, 2);
-        assert!(flow.consume(1).is_err());
+        assert!(flow.consume().is_err());
     }
 
     #[test]
@@ -565,7 +571,7 @@ mod tests {
             ..Default::default()
         };
         assert!(flow.on_incoming_flow(answer, OutputHandle(0)).1);
-        assert!(flow.consume(1).is_err());
+        assert!(flow.consume().is_err());
     }
 
     /// Waits for one credit and takes it.

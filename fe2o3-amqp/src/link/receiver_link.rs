@@ -223,6 +223,7 @@ where
             message_format,
             rcv_settle_mode: mode,
             message,
+            credit: None,
         };
 
         Ok(delivery)

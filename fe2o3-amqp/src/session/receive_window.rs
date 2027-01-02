@@ -9,7 +9,6 @@ use tokio::sync::Notify;
 pub(crate) struct ReceiveWindow {
     maximum: u32,
     held: AtomicU32,
-    released: AtomicU32,
     pub changed: Notify,
 }
 impl ReceiveWindow {
@@ -17,7 +16,6 @@ impl ReceiveWindow {
         Arc::new(Self {
             maximum,
             held: AtomicU32::new(0),
-            released: AtomicU32::new(0),
             changed: Notify::new(),
         })
     }
@@ -26,17 +24,6 @@ impl ReceiveWindow {
     }
     pub fn available(&self) -> u32 {
         self.maximum - self.held.load(Ordering::Acquire)
-    }
-    fn consumed(&self) {
-        self.released.fetch_add(1, Ordering::AcqRel);
-        self.changed.notify_one();
-    }
-    pub(crate) fn consumed_without_hold(&self) {
-        self.consumed();
-    }
-
-    pub fn take_released(&self) -> u32 {
-        self.released.swap(0, Ordering::AcqRel)
     }
     pub fn reserve(self: &Arc<Self>) -> Option<Slot> {
         self.held
@@ -52,6 +39,6 @@ pub(crate) struct Slot(Arc<ReceiveWindow>);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.held.fetch_sub(1, Ordering::AcqRel);
-        self.0.consumed();
+        self.0.changed.notify_one();
     }
 }

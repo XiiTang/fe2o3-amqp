@@ -180,7 +180,7 @@ impl Builder {
             remote_handle_max: u32::MAX,
             incoming_channel: None,
             next_incoming_id: 0,
-            need_flow_count: 0,
+            announced_window: 0,
             receive_window: super::receive_window::ReceiveWindow::new(self.incoming_window),
             remote_incoming_window: 0,
             remote_incoming_window_exhausted_buffer: VecDeque::new(),

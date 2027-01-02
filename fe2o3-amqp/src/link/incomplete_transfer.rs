@@ -33,6 +33,8 @@ pub(crate) struct IncompleteTransfer {
     pub buffer: Vec<u8>,
     pub section_number: Option<u32>,
     pub section_offset: u64,
+    /// Goes with the delivery when its last transfer arrives.
+    pub credit: Option<super::credit::CreditTicket>,
 }
 
 impl IncompleteTransfer {
@@ -56,6 +58,7 @@ impl IncompleteTransfer {
             buffer: partial_payload.to_vec(),
             section_number: Some(number),
             section_offset: offset,
+            credit: None,
         })
     }
     /// Like `|=` operator but works on the field level

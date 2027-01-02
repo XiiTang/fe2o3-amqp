@@ -416,8 +416,9 @@ pub struct Session {
     pub(crate) incoming_channel: Option<IncomingChannel>,
     // initialize with 0 first and change after receiving the remote Begin
     pub(crate) next_incoming_id: TransferNumber,
-    // Consumed transfer slots since the last session-only window update.
-    pub(crate) need_flow_count: u32,
+    // The incoming window the peer still sees: the last one sent, less every
+    // transfer that arrived since.
+    pub(crate) announced_window: u32,
     pub(crate) receive_window: Arc<receive_window::ReceiveWindow>,
     pub(crate) remote_incoming_window: SequenceNo,
     // Outgoing transfers that are blocked by the remote-incoming-window
@@ -667,11 +668,11 @@ impl Session {
     /// Build a session-only flow that re-advertises the session window. It carries no link
     /// state (`handle` and the link fields are unset), so it only updates the peer's view of
     /// our session window via the advanced `next-incoming-id`.
-    fn on_outgoing_session_flow(&self) -> SessionFrame {
+    fn on_outgoing_session_flow(&mut self) -> SessionFrame {
         let flow = Flow {
             // Session flow states
             next_incoming_id: Some(self.next_incoming_id),
-            incoming_window: self.receive_window.available(),
+            incoming_window: self.announce_window(),
             next_outgoing_id: self.next_outgoing_id,
             outgoing_window: self.outgoing_window,
             // No link flow states: this is a session-only flow
@@ -1137,8 +1138,9 @@ impl endpoint::Session for Session {
     }
 
     fn on_refused_incoming_transfer(&mut self) {
+        // It took one of the peer's transfers and holds no slot.
         self.note_incoming_transfer();
-        self.receive_window.consumed_without_hold();
+        self.receive_window.changed.notify_one();
     }
 
     /// Handle an incoming transfer.
@@ -1402,7 +1404,7 @@ impl endpoint::Session for Session {
         let begin = Begin {
             remote_channel: self.incoming_channel.map(Into::into),
             next_outgoing_id: self.next_outgoing_id,
-            incoming_window: self.receive_window.available(),
+            incoming_window: self.announce_window(),
             outgoing_window: self.outgoing_window,
             handle_max: self.handle_max.clone(),
             offered_capabilities: self.offered_capabilities.clone().map(Into::into),
@@ -1489,7 +1491,7 @@ impl endpoint::Session for Session {
         let flow = Flow {
             // Session flow states
             next_incoming_id: Some(self.next_incoming_id),
-            incoming_window: self.receive_window.available(),
+            incoming_window: self.announce_window(),
             next_outgoing_id: self.next_outgoing_id,
             outgoing_window: self.outgoing_window,
             // Link flow states
@@ -1516,16 +1518,18 @@ impl endpoint::Session for Session {
     }
 
     fn maybe_outgoing_session_flow(&mut self) -> Option<SessionOutgoingItem> {
-        self.need_flow_count = self
-            .need_flow_count
-            .saturating_add(self.receive_window.take_released());
         // Only send while the session is fully mapped; no flows are emitted during teardown.
         if !matches!(self.local_state, SessionState::Mapped) {
             return None;
         }
 
-        if self.need_flow_count >= (self.incoming_window / 2).max(1) {
-            self.need_flow_count = 0;
+        // Transfers waiting on one link may hold more than half the window, so
+        // a peer that sees none left gets whatever is free for the others.
+        let available = self.receive_window.available();
+        let free = available.saturating_sub(self.announced_window);
+        if free >= (self.incoming_window / 2).max(1)
+            || (self.announced_window == 0 && available > 0)
+        {
             Some(SessionOutgoingItem::SingleFrame(
                 self.on_outgoing_session_flow(),
             ))
@@ -1832,6 +1836,13 @@ impl Session {
     fn note_incoming_transfer(&mut self) {
         self.next_incoming_id = self.next_incoming_id.wrapping_add(1);
         self.remote_outgoing_window = self.remote_outgoing_window.saturating_sub(1);
+        self.announced_window = self.announced_window.saturating_sub(1);
+    }
+
+    /// The window to put into a Begin or Flow that is about to be sent.
+    fn announce_window(&mut self) -> u32 {
+        self.announced_window = self.receive_window.available();
+        self.announced_window
     }
 }
 
@@ -1861,6 +1872,83 @@ mod tests {
                 SessionState::Mapped,
                 Arc::new(OnceLock::new()),
             )
+    }
+
+    fn session_flow(session: &mut Session) -> Option<fe2o3_amqp_types::performatives::Flow> {
+        match session.maybe_outgoing_session_flow()? {
+            SessionOutgoingItem::SingleFrame(SessionFrame {
+                body: SessionFrameBody::Flow(flow),
+                ..
+            }) => Some(flow),
+            _ => panic!("expected a single session flow frame"),
+        }
+    }
+
+    #[test]
+    fn one_links_held_transfers_leave_the_rest_of_the_window_usable() {
+        for window in [0u32, 1, 8, 256] {
+            let mut session = Builder::new().incoming_window(window).into_session(
+                OutgoingChannel(0),
+                SessionState::Mapped,
+                Arc::new(OnceLock::new()),
+            );
+            session.announce_window();
+            // A slow link keeps more than half of the window.
+            let held = window * 5 / 8;
+            let mut slow: Vec<_> = (0..held)
+                .map(|_| {
+                    session.note_incoming_transfer();
+                    session.receive_window.reserve().unwrap()
+                })
+                .collect();
+            assert!(session_flow(&mut session).is_none());
+            // A fast link's transfers, each consumed at once, never find the
+            // peer without a window.
+            for _ in held..window * 5 {
+                assert!(session.announced_window > 0, "{window}");
+                session.note_incoming_transfer();
+                drop(session.receive_window.reserve().unwrap());
+                if let Some(flow) = session_flow(&mut session) {
+                    assert_eq!(flow.incoming_window, window - held);
+                }
+            }
+            // Refused transfers take from the peer's window and hold no slot.
+            for _ in 0..window * 2 {
+                assert!(session.announced_window > 0, "{window}");
+                session.on_refused_incoming_transfer();
+                session_flow(&mut session);
+            }
+            slow.clear();
+            let reopened = session_flow(&mut session).map(|flow| flow.incoming_window);
+            assert_eq!(reopened, (held > 0).then_some(window));
+            assert!(session_flow(&mut session).is_none(), "one flow per change");
+        }
+    }
+
+    /// Any frame that carries the window tells the peer, not only the
+    /// session's own flow.
+    #[test]
+    fn a_link_flow_announces_the_window_too() {
+        use crate::endpoint::{AttachmentId, LinkFlow};
+        let mut session = mapped_session();
+        let id = AttachmentId::allocate();
+        session
+            .link_name_by_output_handle
+            .insert(super::OutputLink {
+                detached: Arc::default(),
+                name: (Role::Receiver, "link".into()),
+                id,
+            });
+        session.announced_window = 1;
+        let flow = LinkFlow {
+            handle: 0.into(),
+            ..Default::default()
+        };
+        let frame = session.on_outgoing_flow(flow, id).unwrap().unwrap();
+        assert!(
+            matches!(frame.body, SessionFrameBody::Flow(flow) if flow.incoming_window == DEFAULT_WINDOW)
+        );
+        assert!(session_flow(&mut session).is_none());
     }
 
     #[test]
@@ -2013,6 +2101,8 @@ mod tests {
             SessionState::Mapped,
             Arc::new(OnceLock::new()),
         );
+        // As the Begin does.
+        session.announce_window();
         let (tx, mut inbox) = tokio::sync::mpsc::channel(6);
         let unsettled = Arc::new(Store::new(None, None).unwrap());
         let flow = Arc::new(LinkFlowState::receiver(LinkFlowStateInner {
@@ -2067,17 +2157,16 @@ mod tests {
         );
         drop(first);
         assert_eq!(session.receive_window.available(), 1);
+        // The peer sees no window at all, so the first free slot is announced.
+        let flow = session_flow(&mut session).expect("a closed window must reopen");
+        assert_eq!(flow.incoming_window, 1);
+        assert_eq!(flow.next_incoming_id, Some(4));
+        // It now sees one, and the next waits for half the window.
+        drop(inbox.recv().await.unwrap());
         assert!(session.maybe_outgoing_session_flow().is_none());
         drop(inbox.recv().await.unwrap());
-        let Some(SessionOutgoingItem::SingleFrame(SessionFrame {
-            body: SessionFrameBody::Flow(flow),
-            ..
-        })) = session.maybe_outgoing_session_flow()
-        else {
-            panic!("consumption must reopen window")
-        };
-        assert_eq!(flow.incoming_window, 2);
-        assert_eq!(flow.next_incoming_id, Some(4));
+        let flow = session_flow(&mut session).expect("consumption must reopen window");
+        assert_eq!(flow.incoming_window, 3);
         drop(inbox);
         assert_eq!(
             session.receive_window.available(),
@@ -2157,12 +2246,11 @@ mod tests {
         let mut session = mapped_session();
 
         // Below half of the incoming window: no flow is due.
-        session.need_flow_count = DEFAULT_WINDOW / 2 - 1;
+        session.announced_window = DEFAULT_WINDOW / 2 + 1;
         assert!(session.maybe_outgoing_session_flow().is_none());
 
-        // At half of the incoming window: a session-only flow is due and the
-        // counter is reset.
-        session.need_flow_count = DEFAULT_WINDOW / 2;
+        // At half of the incoming window: a session-only flow is due.
+        session.announced_window = DEFAULT_WINDOW / 2;
         let item = session
             .maybe_outgoing_session_flow()
             .expect("session flow should be due");
@@ -2185,9 +2273,9 @@ mod tests {
         assert_eq!(flow.next_outgoing_id, session.next_outgoing_id);
         assert_eq!(flow.outgoing_window, session.outgoing_window);
 
-        // The counter must be reset after the flow is emitted, so no flow is
-        // due immediately after.
-        assert_eq!(session.need_flow_count, 0);
+        // The peer now sees the whole window, so no flow is due immediately
+        // after.
+        assert_eq!(session.announced_window, DEFAULT_WINDOW);
         assert!(session.maybe_outgoing_session_flow().is_none());
     }
 
@@ -2234,7 +2322,7 @@ mod tests {
     fn maybe_outgoing_session_flow_skips_when_not_mapped() {
         let mut session = mapped_session();
         session.local_state = SessionState::EndSent;
-        session.need_flow_count = u32::MAX;
+        session.announced_window = 0;
 
         assert!(session.maybe_outgoing_session_flow().is_none());
     }

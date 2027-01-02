@@ -181,6 +181,11 @@ impl Sender {
         self.tx.reserve().await.map_err(|_| Refused)
     }
 
+    /// [`Self::control_room`] that borrows nothing.
+    pub(crate) async fn owned_control_room(self) -> Option<mpsc::OwnedPermit<LinkFrame>> {
+        self.tx.reserve_owned().await.ok()
+    }
+
     pub(crate) fn routes(&self) -> Routes {
         self.routes.clone()
     }
@@ -263,6 +268,7 @@ mod tests {
             performative,
             payload: Payload::from_static(b"data"),
             window_slot: None,
+            credit: None,
             queue_slot: None,
         }
     }

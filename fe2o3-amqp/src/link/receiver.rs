@@ -420,6 +420,7 @@ impl Receiver {
                     performative,
                     payload,
                     window_slot,
+                    credit,
                     ..
                 } => {
                     match self
@@ -428,6 +429,7 @@ impl Receiver {
                             performative,
                             payload,
                             window_slot,
+                            credit,
                             ReceiveContext::Live,
                             observer,
                         )
@@ -563,6 +565,7 @@ impl Receiver {
                     performative,
                     payload,
                     window_slot,
+                    credit,
                     ..
                 } => {
                     match self
@@ -571,6 +574,7 @@ impl Receiver {
                             performative,
                             payload,
                             window_slot,
+                            credit,
                             ReceiveContext::Stopped,
                             observer,
                         )
@@ -886,6 +890,41 @@ impl Receiver {
     /// Set the link credit. This will stop draining if the link is in a draining cycle
     pub async fn set_credit(&mut self, credit: SequenceNo) -> Result<(), IllegalLinkStateError> {
         self.inner.set_credit(credit).await
+    }
+
+    /// Waits until the credit the link has left and the deliveries whose
+    /// [`CreditTicket`](super::credit::CreditTicket) is still held come to at
+    /// most half of `window`, then for room to send a Flow.
+    /// [`refill_credit`](Self::refill_credit) takes that room. `None` once the
+    /// link is detached or its session stopped.
+    ///
+    /// The future borrows nothing, so it can wait beside `recv`. Dropping it
+    /// gives the room back.
+    pub fn credit_due(
+        &self,
+        window: u32,
+    ) -> impl std::future::Future<Output = Option<super::credit::CreditRoom>> + Send + 'static {
+        super::credit::due(
+            self.inner.link.flow_state.clone(),
+            self.inner.link.output_handle.clone(),
+            self.inner.outgoing.clone(),
+            window,
+        )
+    }
+
+    /// Grants the credit that, with the held tickets, comes to `window`, and
+    /// sends it at once. Answers whether it did: the room is given back when
+    /// the link is no longer the one it was for, when more than half of
+    /// `window` is taken by now, or during a drain.
+    pub fn refill_credit(
+        &mut self,
+        room: super::credit::CreditRoom,
+        window: u32,
+    ) -> Result<bool, FlowError> {
+        let link = &self.inner.link;
+        link.unsettled().check()?;
+        super::submit_work(|| room.refill(&link.flow_state, link.output_handle.as_ref(), window))
+            .ok_or(FlowError::IllegalState)
     }
 
     /// Drain the link.
@@ -1715,10 +1754,18 @@ where
                 performative,
                 payload,
                 window_slot,
+                credit,
                 ..
             } => {
                 let delivery = self
-                    .receive_transfer(performative, payload, window_slot, context, observer)
+                    .receive_transfer(
+                        performative,
+                        payload,
+                        window_slot,
+                        credit,
+                        context,
+                        observer,
+                    )
                     .await?;
                 Ok(delivery.map(ReceiverReadStep::Delivery))
             }
@@ -1761,6 +1808,7 @@ where
         performative: Transfer,
         payload: Payload,
         window_slot: Option<crate::session::receive_window::Slot>,
+        credit: Option<super::credit::CreditTicket>,
         context: ReceiveContext,
         observer: &mut O,
     ) -> Result<Option<Delivery<T>>, ReceiveFault>
@@ -1769,9 +1817,21 @@ where
         O: ReceiverTransferObserver + ?Sized,
     {
         let mut commit = TransferCommit { committed: false };
-        let result = self
+        // A continuation goes on with the credit its delivery's first transfer
+        // spent. Whatever ends the delivery early returns it here.
+        let credit = credit.or_else(|| {
+            self.incomplete_transfer
+                .as_mut()
+                .and_then(|partial| partial.credit.take())
+        });
+        let mut result = self
             .on_incoming_transfer(performative, payload, context, observer, &mut commit)
             .await;
+        if let Ok(Some(delivery)) = &mut result {
+            delivery.credit = credit;
+        } else if let Some(partial) = &mut self.incomplete_transfer {
+            partial.credit = credit;
+        }
         if result.is_err() && !commit.committed {
             commit.commit(ReceiverTransferEffect::Failed, observer);
         }
@@ -3551,6 +3611,7 @@ mod tests {
             performative,
             payload,
             window_slot: None,
+            credit: None,
             queue_slot: None,
         }
     }
@@ -4075,6 +4136,7 @@ mod tests {
                     transfer,
                     payload,
                     None,
+                    None,
                     ReceiveContext::Live,
                     &mut NoopTransferObserver,
                 )
@@ -4219,6 +4281,7 @@ mod tests {
                 performative: transfer.clone(),
                 payload: full.into(),
                 window_slot: None,
+                credit: None,
                 queue_slot: None,
             })
             .await
@@ -4233,6 +4296,7 @@ mod tests {
                 performative: transfer,
                 payload: vec![0, 0x53, 0x75, 0xa0, 2, 0].into(),
                 window_slot: None,
+                credit: None,
                 queue_slot: None,
             })
             .await
@@ -4342,6 +4406,7 @@ mod tests {
             .receive_transfer::<fe2o3_amqp_types::messaging::Body<serde_amqp::Value>, _>(
                 transfer,
                 prefix.clone().into(),
+                None,
                 None,
                 ReceiveContext::Live,
                 &mut NoopTransferObserver,
@@ -4792,6 +4857,7 @@ mod tests {
             performative: transfer,
             payload,
             window_slot: None,
+            credit: None,
             queue_slot: None,
         }
     }

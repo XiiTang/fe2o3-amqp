@@ -113,9 +113,17 @@ pub struct Delivery<T> {
     pub(crate) rcv_settle_mode: Option<ReceiverSettleMode>,
 
     pub(crate) message: Message<T>,
+
+    pub(crate) credit: Option<super::credit::CreditTicket>,
 }
 
 impl<T> Delivery<T> {
+    /// Takes the credit this delivery spent, to hold it longer than the
+    /// delivery. Without this the delivery returns it when dropped.
+    pub fn take_credit(&mut self) -> Option<super::credit::CreditTicket> {
+        self.credit.take()
+    }
+
     /// Get the link output handle
     pub fn handle(&self) -> &Handle {
         &self.link_output_handle

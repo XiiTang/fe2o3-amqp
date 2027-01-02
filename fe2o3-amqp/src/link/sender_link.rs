@@ -111,6 +111,7 @@ where
         let first = room.admit_first(&transfer)?;
         first.send(LinkFrame::Transfer {
             window_slot: None,
+            credit: None,
             queue_slot: None,
             input_handle: input_handle.clone(),
             attachment: attachment.id,
@@ -127,6 +128,7 @@ where
             };
             room.send(LinkFrame::Transfer {
                 window_slot: None,
+                credit: None,
                 queue_slot: None,
                 input_handle: input_handle.clone(),
                 attachment: attachment.id,
@@ -365,6 +367,7 @@ where
                 }
                 room.send(LinkFrame::Transfer {
                     window_slot: None,
+                    credit: None,
                     queue_slot: None,
                     input_handle: input_handle.clone(),
                     attachment: attachment.id,
@@ -404,6 +407,7 @@ where
             let payload_len = payload.len();
             let frame = LinkFrame::Transfer {
                 window_slot: None,
+                credit: None,
                 queue_slot: None,
                 input_handle: input_handle.clone(),
                 attachment: attachment.id,

@@ -2017,3 +2017,25 @@ lock and the settlement. `credit_lost_before_the_wait_is_reported` takes the
 credit after the send began, withholds the next grant until the report, and
 covers a detach that is already there. Not reported upstream. Reassess on
 upgrade with upstream's delivery futures.
+
+## The session window reopens from what the peer still sees (Boundless AMQP 1.0 Sessions)
+
+Upstream counts incoming Transfers and re-advertises the window after half of
+it. This fork's window is real room, so it counted released slots instead, and
+only the Session's own Flow cleared that count. Two cases went wrong. A link
+whose Transfers hold more than half of the window left the peer at zero while
+the other links still had room: half of the window could never be released. A
+link Flow that had just told the peer the whole window was followed by a
+session Flow that said the same again.
+
+The session now keeps the window the peer still sees: set by the Begin and
+every Flow, less each Transfer that arrives, a refused one included. It sends
+a Flow when at least half of the window is free beyond that, or when the peer
+sees none and any is free. A window of zero sends none, and a window of one
+sends one Flow for each Transfer.
+
+`one_links_held_transfers_leave_the_rest_of_the_window_usable` covers windows
+of 0, 1, 8 and 256 with a slow link, a fast link and refused Transfers.
+`a_link_flow_announces_the_window_too` covers the link's Flow. Not reported
+upstream: its window is not room. Reassess with upstream session flow control
+on upgrade.

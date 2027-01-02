@@ -537,19 +537,13 @@ where
             let SessionFrameBody::Flow(flow) = &mut body else {
                 return Ok(Running::Continue);
             };
-            *flow = Flow {
-                next_incoming_id: flow.next_incoming_id,
-                incoming_window: flow.incoming_window,
-                next_outgoing_id: flow.next_outgoing_id,
-                outgoing_window: flow.outgoing_window,
-                handle: None,
-                delivery_count: None,
-                link_credit: None,
-                available: None,
-                drain: false,
-                echo: false,
-                properties: None,
-            };
+            flow.handle = None;
+            flow.delivery_count = None;
+            flow.link_credit = None;
+            flow.available = None;
+            flow.drain = false;
+            flow.echo = false;
+            flow.properties = None;
         }
         let channel = OutgoingChannel(channel);
         let frame = match body {
